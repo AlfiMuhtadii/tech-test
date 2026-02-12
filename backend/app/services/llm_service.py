@@ -369,6 +369,7 @@ def _build_prompt(
     match_percent: float,
     match_reason: str,
     jd_skills_override: list[str] | None = None,
+    candidate_strengths: list[str] | None = None,
 ) -> str:
     """
     Deterministic, token-efficient, validator-friendly prompt.
@@ -379,6 +380,19 @@ def _build_prompt(
     if jd_skills_override:
         override_text = "\n\nHR_CONFIRMED_JD_SKILLS:\n" + "\n".join(jd_skills_override)
 
+    strengths = [str(s).strip() for s in (candidate_strengths or []) if str(s).strip()]
+    growth_mode = len(missing_skills) == 0
+    missing_rules = (
+        "1. missing_skills must be an empty array [].\n"
+        "2. action_steps and interview_questions must each contain exactly 3 items focused on CANDIDATE_STRENGTHS.\n"
+        "3. Keep special characters exactly (examples: C#, C++, Node.js, English & French).\n"
+        "4. roadmap_markdown must be a growth plan based on CANDIDATE_STRENGTHS and mirror action_steps.\n"
+    ) if growth_mode else (
+        "1. missing_skills must exactly mirror provided MISSING_SKILLS list (same items, no additions).\n"
+        "2. Keep special characters exactly (examples: C#, C++, Node.js, English & French).\n"
+        "3. action_steps and interview_questions must each contain exactly 3 items.\n"
+        "4. Every action_step and interview question must target missing_skills.\n"
+    )
     prompt = (
         "Return ONLY valid JSON for resume-vs-jd gap analysis.\n"
         "Do not include prose outside JSON.\n\n"
@@ -392,11 +406,8 @@ def _build_prompt(
         "\"match_reason\":\"...\""
         "}\n\n"
         "Rules:\n"
-        "1. missing_skills must exactly mirror provided MISSING_SKILLS list (same items, no additions).\n"
-        "2. Keep special characters exactly (examples: C#, C++, Node.js, English & French).\n"
-        "3. action_steps and interview_questions must each contain exactly 3 items.\n"
-        "4. Every action_step and interview question must target missing_skills.\n"
-        "5. roadmap_markdown must include headings in this exact order:\n"
+        + missing_rules
+        + "5. roadmap_markdown must include headings in this exact order:\n"
         "## Gap Summary\n"
         "## Priority Skills to Learn\n"
         "## Concrete Steps\n"
@@ -406,6 +417,9 @@ def _build_prompt(
         "Input facts (deterministic source of truth):\n"
         "MISSING_SKILLS:\n"
         + ("\n".join(f"- {s}" for s in missing_skills) if missing_skills else "- none")
+        + "\n\n"
+        + "CANDIDATE_STRENGTHS:\n"
+        + ("\n".join(f"- {s}" for s in strengths) if strengths else "- none")
         + "\n\n"
         f"MATCH_PERCENT: {round(float(match_percent), 2)}\n"
         f"MATCH_REASON: {match_reason}\n"
@@ -443,7 +457,7 @@ async def process_gap_analysis(gap_analysis_id) -> None:
         prompt = ""
         try:
             max_chars = settings.max_prompt_chars
-            missing, match_percent, match_reason, _ = await match_skills(
+            missing, match_percent, match_reason, matcher_top = await match_skills(
                 resume_text=resume_text,
                 jd_text=jd_text,
                 jd_skills_override=override,
@@ -459,6 +473,7 @@ async def process_gap_analysis(gap_analysis_id) -> None:
                         match_percent,
                         match_reason,
                         override,
+                        matcher_top,
                     ),
                     fallback_to="heuristic",
                 )
@@ -468,6 +483,7 @@ async def process_gap_analysis(gap_analysis_id) -> None:
                 match_percent,
                 match_reason,
                 override,
+                matcher_top,
             )
             await run_gap_analysis_ai(session, analysis.id, provider, prompt, fallback_to="local_llm")
         except ValueError as exc:

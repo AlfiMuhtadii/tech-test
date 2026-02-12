@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+import random
 from datetime import datetime, timezone
 import asyncio
 import logging
@@ -19,7 +20,7 @@ from app.models.gap import GapAnalysis, GapAnalysisStatus, GapResult, LlmRun, Ll
 from app.db.session import AsyncSessionLocal
 from app.core.config import settings
 from app.services.skill_matcher import match_skills, detect_skills
-from app.services.skill_taxonomy import extract_skills
+from app.services.skill_taxonomy import extract_skills, get_onet_skill_kind_map_db
 from app.services.esco_repository import get_skill_depth_map
 
 logger = logging.getLogger("app.gap_analysis_ai")
@@ -333,6 +334,18 @@ def _refine_missing_skills(
     resume_lower = resume_text.lower()
     jd_keys = {_skill_key(s) for s in jd_extracted if s}
     resume_keys = {_skill_key(s) for s in resume_extracted if s}
+    low_signal = {
+        "must",
+        "have",
+        "required",
+        "requirement",
+        "requirements",
+        "experience",
+        "skill",
+        "skills",
+        "ability",
+        "knowledge",
+    }
 
     refined: list[str] = []
     seen: set[str] = set()
@@ -342,6 +355,10 @@ def _refine_missing_skills(
             continue
         key = _skill_key(raw)
         if not key or key in seen:
+            continue
+        tokens = [t for t in re.findall(r"[a-z0-9\+\#\.\-]+", key) if t]
+        token0 = tokens[0].strip(".-_") if tokens else ""
+        if len(tokens) == 1 and token0 in low_signal:
             continue
         seen.add(key)
 
@@ -365,6 +382,105 @@ def _dedupe_by_key(items: list[str]) -> list[str]:
         seen.add(key)
         out.append(raw)
     return out
+
+
+def _text_mentions_allowed_skill(
+    text: str,
+    required_skills: list[str],
+    universe_skills: list[str],
+) -> bool:
+    t = str(text or "").strip().lower()
+    if not t:
+        return False
+    for skill in required_skills:
+        k = _skill_key(skill)
+        if k and _phrase_in_text(k, t):
+            return True
+    # If no direct required-skill mention, accept only when no other known skill is mentioned.
+    for skill in universe_skills:
+        k = _skill_key(skill)
+        if k and _phrase_in_text(k, t):
+            return False
+    return False
+
+
+def _sanitize_llm_action_steps(
+    steps: list[dict[str, str]],
+    target_skills: list[str],
+    universe_skills: list[str],
+) -> list[dict[str, str]]:
+    if not steps or not target_skills:
+        return []
+    out: list[dict[str, str]] = []
+    for step in steps:
+        title = str(step.get("title", "")).strip()
+        why = str(step.get("why", "")).strip()
+        deliverable = str(step.get("deliverable", "")).strip()
+        if not title or not why or not deliverable:
+            continue
+        if not (
+            _text_mentions_allowed_skill(title, target_skills, universe_skills)
+            or _text_mentions_allowed_skill(why, target_skills, universe_skills)
+            or _text_mentions_allowed_skill(deliverable, target_skills, universe_skills)
+        ):
+            continue
+        out.append({"title": title, "why": why, "deliverable": deliverable})
+    return out
+
+
+def _sanitize_llm_questions(
+    questions: list[dict[str, str]],
+    target_skills: list[str],
+    universe_skills: list[str],
+) -> list[dict[str, str]]:
+    if not questions or not target_skills:
+        return []
+    out: list[dict[str, str]] = []
+    target_keys = {_skill_key(s): s for s in target_skills}
+    for q in questions:
+        question = str(q.get("question", "")).strip()
+        focus_gap = str(q.get("focus_gap", "")).strip()
+        what_good = str(q.get("what_good_looks_like", "")).strip()
+        if not question or not what_good:
+            continue
+        focus_key = _skill_key(focus_gap)
+        if focus_key not in target_keys:
+            continue
+        if not (
+            _text_mentions_allowed_skill(question, target_skills, universe_skills)
+            or _text_mentions_allowed_skill(what_good, target_skills, universe_skills)
+            or _text_mentions_allowed_skill(focus_gap, target_skills, universe_skills)
+        ):
+            continue
+        out.append({"question": question, "focus_gap": target_keys[focus_key], "what_good_looks_like": what_good})
+    return out
+
+
+def _select_growth_topics(
+    resume_skills: list[str],
+    jd_skills: list[str],
+    ranked_skills: list[str] | None = None,
+    random_seed: str | None = None,
+    randomize_unweighted: bool = False,
+) -> list[str]:
+    ranked = _dedupe_by_key([str(s).strip() for s in (ranked_skills or []) if str(s).strip()])
+    resume = _dedupe_by_key(resume_skills)
+    jd_keys = {_skill_key(s) for s in jd_skills}
+    resume_keys = {_skill_key(s): s for s in resume}
+    overlap = [resume_keys[k] for k in resume_keys if k in jd_keys]
+
+    if settings.taxonomy_provider == "esco" or randomize_unweighted:
+        # ESCO has no native weight; allow stable randomized ordering for growth focus.
+        rng = random.Random(random_seed or "growth-random")
+        overlap = list(overlap)
+        resume = list(resume)
+        rng.shuffle(overlap)
+        rng.shuffle(resume)
+        candidates = _dedupe_by_key(overlap + resume)
+    else:
+        # O*NET / hybrid keeps weighted ranking first.
+        candidates = _dedupe_by_key(ranked + overlap + resume)
+    return candidates[:3]
 
 
 def _compute_overlap_match(
@@ -937,6 +1053,8 @@ async def _persist_success(
     # FACT layer: missing skills come from deterministic matcher diff.
     if matcher_refined_missing:
         missing = list(matcher_refined_missing)
+    elif llm_refined_missing:
+        missing = list(llm_refined_missing)
     else:
         missing = list(_dedupe_by_key(matcher_missing))
     original_missing = list(missing)
@@ -951,20 +1069,37 @@ async def _persist_success(
     #         missing = filtered
     missing_changed = set(map(str.lower, original_missing)) != set(map(str.lower, missing))
 
+    hybrid_randomize = False
+    if settings.taxonomy_provider == "hybrid":
+        onet_kind_map = await get_onet_skill_kind_map_db()
+        onet_keys = set(onet_kind_map.keys())
+        probe = _dedupe_by_key(jd_extracted + resume_extracted + matcher_top)
+        hybrid_randomize = not any(_skill_key(s) in onet_keys for s in probe)
+
+    growth_topics = _select_growth_topics(
+        resume_extracted,
+        jd_extracted,
+        matcher_top,
+        random_seed=str(analysis.id),
+        randomize_unweighted=hybrid_randomize,
+    )
+    generation_topics = missing if missing else growth_topics
+    skill_universe = _dedupe_by_key(jd_extracted + resume_extracted + generation_topics)
+
     interview_questions = result.interview_questions if not provider_is_heuristic else []
     priority_skills = result.top_priority_skills if not provider_is_heuristic else []
 
     if provider_is_heuristic:
         ranked = await _rank_missing_skills(session, missing, analysis.jd_text)
-        missing_for_steps = ranked if ranked else (missing[:3] if missing else [])
+        missing_for_steps = ranked if ranked else generation_topics[:3]
         action_steps = _build_action_steps(missing_for_steps, analysis.jd_text)
     else:
         action_steps = result.action_steps if isinstance(result.action_steps, list) else []
-        if not action_steps and missing:
-            action_steps = _build_action_steps(missing[:3], analysis.jd_text)
+        if not action_steps and generation_topics:
+            action_steps = _build_action_steps(generation_topics[:3], analysis.jd_text)
 
     if not action_steps:
-        action_steps = _fallback_action_steps(missing)
+        action_steps = _fallback_action_steps(generation_topics)
 
     def _steps_to_dicts(steps: list[Any]) -> list[dict[str, str]]:
         out: list[dict[str, str]] = []
@@ -1012,12 +1147,12 @@ async def _persist_success(
 
     def _normalize_llm_questions(
         questions: list[dict[str, str]],
-        missing_skills: list[str],
+        target_skills: list[str],
     ) -> list[dict[str, str]]:
-        if not questions or not missing_skills:
+        if not questions or not target_skills:
             return []
         normalized: list[dict[str, str]] = []
-        missing_lower = {m.lower(): m for m in missing_skills}
+        target_lower = {m.lower(): m for m in target_skills}
         for q in questions:
             question = str(q.get("question", "")).strip()
             focus_gap = str(q.get("focus_gap", "")).strip()
@@ -1025,14 +1160,14 @@ async def _persist_success(
             if not question or not what_good:
                 continue
             focus_key = focus_gap.lower() if focus_gap else ""
-            if focus_key not in missing_lower:
+            if focus_key not in target_lower:
                 matched = None
                 q_lower = question.lower()
-                for token in missing_skills:
+                for token in target_skills:
                     if token.lower() in q_lower:
                         matched = token
                         break
-                focus_gap = matched if matched is not None else missing_skills[0]
+                focus_gap = matched if matched is not None else target_skills[0]
             normalized.append(
                 {
                     "question": question,
@@ -1048,7 +1183,7 @@ async def _persist_success(
         idx = 0
         while len(normalized) < 3:
             base = normalized[idx % len(normalized)]
-            next_gap = missing_skills[len(normalized) % len(missing_skills)]
+            next_gap = target_skills[len(normalized) % len(target_skills)]
             normalized.append(
                 {
                     "question": base["question"],
@@ -1060,16 +1195,19 @@ async def _persist_success(
         return normalized[:3]
 
     action_steps = _steps_to_dicts(action_steps)
+    if getattr(provider, "name", "") != "heuristic":
+        action_steps = _sanitize_llm_action_steps(action_steps, generation_topics, skill_universe)
     interview_questions = _questions_to_dicts(interview_questions)
     if getattr(provider, "name", "") != "heuristic":
-        interview_questions = _normalize_llm_questions(interview_questions, missing)
+        interview_questions = _normalize_llm_questions(interview_questions, generation_topics)
+        interview_questions = _sanitize_llm_questions(interview_questions, generation_topics, skill_universe)
     if not interview_questions:
-        interview_questions = _build_interview_questions(missing[:3], analysis.jd_text)
+        interview_questions = _build_interview_questions(generation_topics[:3], analysis.jd_text)
 
     if getattr(provider, "name", "") != "heuristic":
         priority_skills = _to_str_list(priority_skills)[:3] if isinstance(priority_skills, list) else []
     if not priority_skills:
-        priority_skills = missing[:3] if missing else []
+        priority_skills = generation_topics[:3]
     # Priority sync rule: top must be subset of missing or weakly matched.
     jd_keys = {_skill_key(s): s for s in jd_extracted}
     resume_key_set = {_skill_key(s) for s in resume_extracted}
@@ -1079,6 +1217,8 @@ async def _persist_success(
     top = [s for s in _dedupe_by_key(priority_skills) if _skill_key(s) in allowed_top]
     if not top and missing:
         top = missing[:3]
+    if not top and not missing:
+        top = growth_topics[:3]
 
     def _step_to_dict(step: Any) -> dict[str, str]:
         if isinstance(step, dict):
@@ -1105,7 +1245,7 @@ async def _persist_success(
     if not use_matcher and missing_changed:
         roadmap_markdown = _fallback_roadmap_markdown(missing, action_steps)
     if not roadmap_markdown:
-        roadmap_markdown = generated_roadmap
+        roadmap_markdown = _fallback_roadmap_markdown(generation_topics, action_steps)
     else:
         if len(action_steps) >= 1:
             roadmap_markdown = _inject_steps_into_roadmap(roadmap_markdown, action_steps)
@@ -1119,7 +1259,7 @@ async def _persist_success(
     resume_set = {s.lower() for s in resume_skills}
 
     rule_violation = False
-    if not missing:
+    if not missing and not growth_topics:
         rule_violation = True
     if any(s.lower() not in jd_set for s in missing):
         rule_violation = True

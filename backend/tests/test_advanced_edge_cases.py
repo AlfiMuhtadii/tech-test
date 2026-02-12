@@ -88,3 +88,16 @@ def test_prompt_truncation(monkeypatch):
     assert len(prompt) <= 100
     monkeypatch.setattr(config_module.settings, "max_prompt_chars", original)
 
+
+def test_extract_skills_prefers_longest_phrase_over_single_token():
+    from app.services import skill_matcher as skill_matcher_module
+
+    mapping = {
+        "social": "social",
+        "social media": "Social Media",
+        "social media design": "Social Media Design",
+    }
+    text = "Social Media Design - Feeds, promotional banners, and digital campaign content."
+    extracted = skill_matcher_module._extract_skills_from_map(text, mapping)
+    assert "Social Media Design" in extracted
+    assert "social" not in extracted

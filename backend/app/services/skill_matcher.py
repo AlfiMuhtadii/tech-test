@@ -426,6 +426,8 @@ def _extract_skills_from_map(text: str, mapping: dict[str, str]) -> list[str]:
             if phrase in mapping and phrase not in seen:
                 found.append(mapping[phrase])
                 seen.add(phrase)
+                # Keep the longest match at this position; avoid adding shorter token-level duplicates.
+                break
     return found
 
 

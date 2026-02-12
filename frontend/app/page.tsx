@@ -214,6 +214,16 @@ export default function HomePage() {
           `${i + 1}. **${q.question}**\n   - Focus gap: ${q.focus_gap}\n   - What good looks like: ${q.what_good_looks_like}`
       )
       .join("\n") ?? "";
+  const growthFocusSkills = Array.isArray(result?.top_priority_skills)
+    ? result.top_priority_skills.filter((s) => typeof s === "string" && s.trim())
+    : [];
+  const isGrowthMode = Boolean(result && missingSkills.length === 0);
+  const statusErrorText =
+    result === null && status && status !== "PENDING"
+      ? status === "FAILED_LLM" || status === "FAILED_VALIDATION"
+        ? "Analysis failed during processing. Please retry with revised input."
+        : null
+      : null;
   const markdownComponents = {
     h1: ({ children }: { children: React.ReactNode }) => (
       <h1 className="text-xl font-semibold text-[var(--text)]">{children}</h1>
@@ -448,6 +458,29 @@ export default function HomePage() {
           )}
         </div>
 
+        {(error || userMessage || statusErrorText) && (
+          <div className="mt-4 space-y-3">
+            {error && (
+              <div className="rounded-2xl border border-rose-200 bg-rose-50/80 p-4 shadow-sm">
+                <div className="text-xs font-semibold uppercase tracking-wide text-rose-700">Request Error</div>
+                <p className="mt-1 text-sm font-medium text-rose-900">{error}</p>
+              </div>
+            )}
+            {userMessage && (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50/80 p-4 shadow-sm">
+                <div className="text-xs font-semibold uppercase tracking-wide text-amber-700">Processing Notice</div>
+                <p className="mt-1 text-sm font-medium text-amber-900">{userMessage}</p>
+              </div>
+            )}
+            {statusErrorText && (
+              <div className="rounded-2xl border border-rose-200 bg-rose-50/80 p-4 shadow-sm">
+                <div className="text-xs font-semibold uppercase tracking-wide text-rose-700">Processing Failed</div>
+                <p className="mt-1 text-sm font-medium text-rose-900">{statusErrorText}</p>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="mt-4 rounded-2xl border border-[var(--border)] bg-white/80 p-5 shadow-sm backdrop-blur">
           <div className="flex flex-wrap items-center gap-3">
             <input
@@ -464,18 +497,6 @@ export default function HomePage() {
             </button>
           </div>
         </div>
-
-        {error && <div className="text-sm text-[var(--danger)]">{error}</div>}
-        {userMessage && (
-          <div className="text-sm text-[var(--danger)]">{userMessage}</div>
-        )}
-        {result === null && status && status !== "PENDING" && (
-          <div className="text-sm text-[var(--danger)]">
-            {status === "FAILED_LLM" || status === "FAILED_VALIDATION"
-              ? "Processing failed. Please retry."
-              : null}
-          </div>
-        )}
       </section>
 
       {result && (
@@ -493,17 +514,43 @@ export default function HomePage() {
 
             <div className="rounded-2xl border border-[var(--border)] bg-white/80 p-5 shadow-sm backdrop-blur">
               <div className="mt-4 space-y-3">
-                <h2 className="text-lg font-semibold text-[var(--text)]">Missing Skills</h2>
-                <div className="flex flex-wrap gap-2">
-                  {missingSkills.map((skill, i) => (
-                    <span
-                      key={`${skill}-${i}`}
-                      className="fade-in-up rounded-full border border-red-100 bg-red-50 px-3 py-1 text-xs font-semibold text-[var(--danger)]"
-                    >
-                      {skill}
-                    </span>
-                  ))}
-                </div>
+                <h2 className="text-lg font-semibold text-[var(--text)]">
+                  {/* {isGrowthMode ? "Growth Focus" : "Missing Skills"} */}
+                  Missing Skills
+                </h2>
+                {isGrowthMode ? (
+                  <div className="rounded-2xl border border-emerald-100 bg-emerald-50/80 p-4">
+                    <p className="text-sm font-semibold text-emerald-900">
+                      No critical skill gap detected for this target role.
+                    </p>
+                    <p className="mt-1 text-xs text-emerald-800">
+                      The roadmap below is in advanced growth mode to deepen the candidate&apos;s current strengths.
+                    </p>
+                    {growthFocusSkills.length > 0 && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {growthFocusSkills.slice(0, 5).map((skill, i) => (
+                          <span
+                            key={`${skill}-${i}`}
+                            className="rounded-full border border-emerald-200 bg-white px-3 py-1 text-xs font-semibold text-emerald-900"
+                          >
+                            {skill}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {missingSkills.map((skill, i) => (
+                      <span
+                        key={`${skill}-${i}`}
+                        className="fade-in-up rounded-full border border-red-100 bg-red-50 px-3 py-1 text-xs font-semibold text-[var(--danger)]"
+                      >
+                        {skill}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -562,7 +609,6 @@ export default function HomePage() {
                 <div className="text-xs font-semibold uppercase tracking-widest text-[var(--text-muted)]">
                   Roadmap (Markdown)
                 </div>
-                <div className="text-xs font-semibold text-[var(--brand-ink)]">AI-Generated</div>
               </div>
               <div className="mt-6">
                 <div className="prose prose-slate max-w-none text-slate-800 prose-p:leading-relaxed prose-li:leading-relaxed prose-headings:tracking-tight prose-h2:mt-10 prose-h2:mb-2 prose-h3:mt-6 prose-h3:mb-1">
