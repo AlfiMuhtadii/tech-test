@@ -548,11 +548,20 @@ def _validate_roadmap_markdown(text: str) -> None:
             raise ValueError("roadmap_markdown Gap Summary must have at least 1 sentence")
 
     priority = _section_slice("## Priority Skills to Learn", "## Concrete Steps")
+    priority_lines = [line.strip() for line in priority.splitlines() if line.strip()]
     priority_items = [
         line
-        for line in priority.splitlines()
-        if line.strip().startswith(("- ", "* ", "+ "))
+        for line in priority_lines
+        if line.startswith(("- ", "* ", "+ ")) or re.match(r"^\d+\.\s+", line)
     ]
+    # Tolerate plain-line skill lists from some providers (no bullet prefix),
+    # as long as the section is compact and not obviously prose/template text.
+    if not priority_items and priority_lines:
+        priority_items = [
+            line
+            for line in priority_lines
+            if len(line.split()) <= 6 and not line.lower().startswith("##")
+        ]
     if priority and not (1 <= len(priority_items) <= 10):
         raise ValueError("roadmap_markdown Priority Skills must have 1-10 bullets")
 
@@ -1019,9 +1028,8 @@ async def _persist_success(
     top = _to_str_list(result.top_priority_skills)
     # Score source:
     # - heuristic mode: use matcher directly
-    # - ESCO mode: matcher can override LLM
-    # - non-ESCO LLM mode: keep LLM score, then apply deterministic overlap guardrail below
-    if use_matcher or (settings.use_esco and matcher_match_reason):
+    # - non-heuristic: deterministic overlap guardrail below is source of truth
+    if use_matcher and matcher_match_reason:
         match_percent = matcher_match_percent
         match_reason = matcher_match_reason
         top = matcher_top
@@ -1032,6 +1040,8 @@ async def _persist_success(
     jd_detected, resume_detected = await detect_skills(analysis.resume_text, analysis.jd_text)
     jd_extracted = _dedupe_by_key(jd_detected)
     resume_extracted = _dedupe_by_key(resume_detected)
+    jd_key_to_label = {_skill_key(s): s for s in jd_extracted if _skill_key(s)}
+    resume_key_set = {_skill_key(s) for s in resume_extracted if _skill_key(s)}
     overlap_percent, overlap_matched, overlap_total = _compute_overlap_match(jd_extracted, resume_extracted)
     if overlap_total > 0:
         match_percent = overlap_percent
@@ -1057,16 +1067,34 @@ async def _persist_success(
         missing = list(llm_refined_missing)
     else:
         missing = list(_dedupe_by_key(matcher_missing))
+    # Deterministic source of truth: missing = JD skills not present in resume skills.
+    deterministic_missing = [
+        jd_key_to_label[k]
+        for k in jd_key_to_label.keys()
+        if k not in resume_key_set
+    ]
+    deterministic_missing = _refine_missing_skills(
+        missing=deterministic_missing,
+        jd_text=analysis.jd_text,
+        resume_text=analysis.resume_text,
+        jd_extracted=jd_extracted,
+        resume_extracted=resume_extracted,
+    )
+    if deterministic_missing:
+        missing = _dedupe_by_key(deterministic_missing)
+    else:
+        missing = []
+    # Final invariant: missing must be consistent with detect_skills output.
+    # Keep only skills that are in JD and not present in resume.
+    jd_key_set = set(jd_key_to_label.keys())
+    missing = [
+        s
+        for s in _dedupe_by_key(missing)
+        if _skill_key(s) in jd_key_set and _skill_key(s) not in resume_key_set
+    ]
     original_missing = list(missing)
     provider_is_heuristic = getattr(provider, "name", "") == "heuristic"
-    # if provider_is_heuristic or settings.use_esco:
-    #     filtered = _filter_missing_against_jd_and_resume(
-    #         missing,
-    #         analysis.jd_text,
-    #         analysis.resume_text,
-    #     )
-    #     if filtered:
-    #         missing = filtered
+
     missing_changed = set(map(str.lower, original_missing)) != set(map(str.lower, missing))
 
     hybrid_randomize = False

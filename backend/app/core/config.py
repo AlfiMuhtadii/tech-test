@@ -97,10 +97,9 @@ class Settings(BaseModel):
         "CANONICAL_SKILLS_PATH",
         str(_base_dir / "datasets" / "canonical_skills.txt"),
     )
+    # Deprecated flag: kept for backward compatibility, not used for taxonomy selection.
     use_esco: bool = os.getenv("USE_ESCO", "false").lower() == "true"
-    taxonomy_provider: str = os.getenv(
-        "TAXONOMY_PROVIDER", "esco" if use_esco else "canonical"
-    ).lower()
+    taxonomy_provider: str = os.getenv("TAXONOMY_PROVIDER", "esco").lower()
     onet_skills_path: str = os.getenv(
         "ONET_SKILLS_PATH",
         str(_base_dir / "datasets" / "onet" / "Skills.txt"),
@@ -133,6 +132,15 @@ class Settings(BaseModel):
     onet_weight_general: float = float(os.getenv("ONET_WEIGHT_GENERAL", "1.0"))
     onet_weight_technology: float = float(os.getenv("ONET_WEIGHT_TECHNOLOGY", "1.25"))
     embedding_provider: str = os.getenv("EMBEDDING_PROVIDER", "none")
+    embedding_api_key: str = _strip_inline_comment(
+        os.getenv("EMBEDDING_API_KEY", os.getenv("LLM_API_KEY", os.getenv("OPENAI_API_KEY", "")))
+    )
+    embedding_base_url: str = _strip_inline_comment(
+        os.getenv("EMBEDDING_BASE_URL", os.getenv("LLM_BASE_URL", os.getenv("OPENAI_BASE_URL", "https://api.openai.com")))
+    )
+    embedding_model: str = _strip_inline_comment(
+        os.getenv("EMBEDDING_MODEL", os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"))
+    )
     openai_embedding_model: str = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
     embedding_similarity_threshold: float = float(os.getenv("EMBEDDING_SIM_THRESHOLD", "0.55"))
     embedding_candidate_limit: int = int(os.getenv("EMBEDDING_CANDIDATE_LIMIT", "250"))

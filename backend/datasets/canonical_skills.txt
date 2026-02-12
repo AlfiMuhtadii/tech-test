@@ -1,4 +1,3 @@
-# Canonical skills (deterministic fallback when USE_ESCO=false)
 python
 golang
 go

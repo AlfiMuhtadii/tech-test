@@ -79,6 +79,8 @@ async def create_or_get_gap_analysis(
     if not normalized_resume or not normalized_jd:
         raise ValueError("Resume and JD must contain alphanumeric characters")
     fingerprint = _fingerprint(normalized_resume, normalized_jd, payload.jd_skills_override)
+    resume_raw = payload.resume_text.strip()
+    jd_raw = payload.jd_text.strip()
 
     stmt = (
         select(GapAnalysis)
@@ -114,8 +116,10 @@ async def create_or_get_gap_analysis(
 
     gap_analysis = GapAnalysis(
         fingerprint=fingerprint,
-        resume_text=normalized_resume,
-        jd_text=normalized_jd,
+        # Keep raw text for analysis consistency with /detect-skills endpoint.
+        # Normalized text is only used for fingerprint/cache key.
+        resume_text=resume_raw,
+        jd_text=jd_raw,
         status=GapAnalysisStatus.PENDING,
         model=payload.model,
         prompt_version=payload.prompt_version,

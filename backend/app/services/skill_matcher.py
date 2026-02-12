@@ -20,6 +20,49 @@ from app.services.skill_ontology import collapse_parent_child_skills
 _WORD_RE = re.compile(r"[a-z0-9\+\#\-\.]+")
 _SKILL_STOPWORDS = {"on", "of", "and", "the", "for", "to", "in", "with", "as", "at"}
 _MAX_EMBEDDING_CANDIDATES = 500
+_ABSTRACT_SKILL_RULES: dict[str, tuple[str, ...]] = {
+    "leadership": (
+        "leadership",
+        "lead team",
+        "leading team",
+        "team lead",
+        "memimpin tim",
+        "kepemimpinan",
+    ),
+    "communication": (
+        "communication",
+        "stakeholder communication",
+        "komunikasi",
+        "berkomunikasi",
+    ),
+    "problem solving": (
+        "problem solving",
+        "solve problems",
+        "pemecahan masalah",
+        "menyelesaikan masalah",
+    ),
+    "collaboration": (
+        "collaboration",
+        "cross functional",
+        "teamwork",
+        "kolaborasi",
+        "kerja sama",
+    ),
+}
+
+
+def _skill_key(value: str) -> str:
+    return " ".join(_WORD_RE.findall(str(value or "").lower())).strip()
+
+
+async def _combined_taxonomy_map() -> dict[str, str]:
+    db_map = await get_skill_taxonomy_map_db()
+    local_map = get_skill_taxonomy_map()
+    if local_map:
+        merged = dict(local_map)
+        merged.update(db_map)
+        return merged
+    return db_map
 
 
 def _weight_general() -> float:
@@ -109,7 +152,9 @@ async def match_skills(
     if jd_skills_override:
         jd_skills = await collapse_parent_child_skills([s.strip() for s in jd_skills_override if s.strip()])
         resume_detected = await collapse_parent_child_skills(extract_skills(resume_text))
-        resume_skills = set(resume_detected)
+        semantic_matched = await _semantic_resume_match(resume_text, jd_skills)
+        rule_matched = _rule_based_resume_matches(jd_skills, resume_text)
+        resume_skills = set(resume_detected) | set(semantic_matched) | set(rule_matched)
         matched = [s for s in jd_skills if s in resume_skills]
         missing = [s for s in jd_skills if s not in resume_skills]
         missing, removed = _filter_missing_by_resume_text(missing, resume_text)
@@ -125,109 +170,34 @@ async def match_skills(
             reason = f"{reason} Resume text filter applied."
         top = _top_priority_from_matches(matched, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
         return missing, match_percent, reason, top
-    taxonomy_map = await get_skill_taxonomy_map_db()
-    if taxonomy_map:
-        taxonomy_jd = _extract_skills_from_map(jd_text, taxonomy_map)
-    else:
-        taxonomy_jd = extract_skills(jd_text)
-    if taxonomy_jd:
-        taxonomy_jd = await collapse_parent_child_skills(taxonomy_jd)
-        if taxonomy_map:
-            taxonomy_resume_list = await collapse_parent_child_skills(_extract_skills_from_map(resume_text, taxonomy_map))
-            taxonomy_resume = set(taxonomy_resume_list)
-        else:
-            taxonomy_resume_list = await collapse_parent_child_skills(extract_skills(resume_text))
-            taxonomy_resume = set(taxonomy_resume_list)
-        if taxonomy_resume:
-            matched = [s for s in taxonomy_jd if s in taxonomy_resume]
-            missing = [s for s in taxonomy_jd if s not in taxonomy_resume]
-            missing, removed_jd = _filter_missing_by_jd_text(missing, jd_text)
-            missing, removed = _filter_missing_by_resume_text(missing, resume_text)
-            total = max(len(taxonomy_jd), 1)
-            if use_onet_weight:
-                match_percent = _weighted_match_percent(taxonomy_jd, missing, onet_kind_map)
-            else:
-                match_percent = round((1 - (len(missing) / total)) * 100, 2)
-            reason = f"ESCO taxonomy matched {total - len(missing)} of {total} JD skills."
-            if use_onet_weight:
-                reason = "Ontology taxonomy weighted match applied."
-            if removed or removed_jd:
-                reason = f"{reason} Resume text filter applied."
-            top = _top_priority_from_matches(matched, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
-            return missing, match_percent, reason, top
-
-        # Fallback: token overlap between JD skills and resume text
-        resume_tokens = set(_tokens(resume_text))
-        matched = [s for s in taxonomy_jd if _skill_in_tokens(s, resume_tokens)]
-        missing = [s for s in taxonomy_jd if s not in matched]
-        missing, removed_jd = _filter_missing_by_jd_text(missing, jd_text)
-        missing, removed = _filter_missing_by_resume_text(missing, resume_text)
-        total = max(len(taxonomy_jd), 1)
-        if use_onet_weight:
-            match_percent = _weighted_match_percent(taxonomy_jd, missing, onet_kind_map)
-        else:
-            match_percent = round((1 - (len(missing) / total)) * 100, 2)
-        reason = f"ESCO JD skills matched by token overlap; {total - len(missing)} of {total}."
-        if use_onet_weight:
-            reason = "Ontology token-overlap weighted match applied."
-        if removed or removed_jd:
-            reason = f"{reason} Resume text filter applied."
-        top = _top_priority_from_matches(matched, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
-        return missing, match_percent, reason, top
-
-    provider = get_embedding_provider()
-    if provider is None:
+    # Keep detect and match on a single deterministic source of truth.
+    jd_skills, resume_skills = await detect_skills(resume_text, jd_text)
+    if not jd_skills:
         return await _fallback_token_match(resume_text, jd_text)
 
-    candidates = _candidate_skills(jd_text)
-    if not candidates:
-        return await _fallback_token_match(resume_text, jd_text)
-
-    texts = [jd_text, resume_text] + candidates
-    try:
-        embeddings = await provider.embed_texts(texts)
-    except Exception:  # noqa: BLE001
-        return await _fallback_token_match(resume_text, jd_text)
-    if not embeddings or len(embeddings) != len(texts):
-        return await _fallback_token_match(resume_text, jd_text)
-    jd_vec = embeddings[0]
-    resume_vec = embeddings[1]
-    skill_vecs = embeddings[2:]
-
-    threshold = settings.embedding_similarity_threshold
-    matched = 0
-    missing: list[str] = []
-    matched_skills: list[str] = []
-    for skill, vec in zip(candidates, skill_vecs):
-        sim_jd = _cosine(jd_vec, vec)
-        sim_resume = _cosine(resume_vec, vec)
-        if sim_jd >= threshold and sim_resume >= threshold:
-            matched += 1
-            matched_skills.append(skill)
-        elif sim_jd >= threshold and sim_resume < threshold:
-            missing.append(skill)
-
+    resume_keys = {_skill_key(s) for s in resume_skills if _skill_key(s)}
+    matched = [s for s in jd_skills if _skill_key(s) in resume_keys]
+    missing = [s for s in jd_skills if _skill_key(s) not in resume_keys]
     missing, removed_jd = _filter_missing_by_jd_text(missing, jd_text)
     missing, removed = _filter_missing_by_resume_text(missing, resume_text)
-    total = max(matched + len(missing), 1)
+
+    total = max(len(jd_skills), 1)
     if use_onet_weight:
-        matched_plus_missing = matched_skills + missing
-        match_percent = _weighted_match_percent(matched_plus_missing, missing, onet_kind_map)
+        match_percent = _weighted_match_percent(jd_skills, missing, onet_kind_map)
+        reason = "Deterministic taxonomy overlap weighted by O*NET skill kind."
     else:
-        match_percent = round((matched / total) * 100, 2)
-    reason = f"Embedding match on {total} candidate skills; {len(missing)} missing identified."
-    if use_onet_weight:
-        reason = f"{reason} Weighted by O*NET skill kind."
+        match_percent = round((1 - (len(missing) / total)) * 100, 2)
+        reason = f"Deterministic taxonomy overlap matched {total - len(missing)} of {total} JD skills."
     if removed or removed_jd:
         reason = f"{reason} Resume text filter applied."
-    top = _top_priority_from_matches(matched_skills, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
+    top = _top_priority_from_matches(matched, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
     return missing, match_percent, reason, top
 
 
 async def _fallback_token_match(
     resume_text: str, jd_text: str
 ) -> tuple[list[str], float, str, list[str]]:
-    taxonomy_map = await get_skill_taxonomy_map_db()
+    taxonomy_map = await _combined_taxonomy_map()
     if taxonomy_map:
         jd_skills = _extract_skills_from_map(jd_text, taxonomy_map)
         resume_skills = set(_extract_skills_from_map(resume_text, taxonomy_map))
@@ -242,8 +212,9 @@ async def _fallback_token_match(
     jd_skills = await collapse_parent_child_skills(jd_skills)
     resume_skills = set(await collapse_parent_child_skills(list(resume_skills)))
 
-    matched = [s for s in jd_skills if s in resume_skills]
-    missing = [s for s in jd_skills if s not in resume_skills]
+    resume_keys = {_skill_key(s) for s in resume_skills if _skill_key(s)}
+    matched = [s for s in jd_skills if _skill_key(s) in resume_keys]
+    missing = [s for s in jd_skills if _skill_key(s) not in resume_keys]
     missing, removed_jd = _filter_missing_by_jd_text(missing, jd_text)
     missing, removed = _filter_missing_by_resume_text(missing, resume_text)
     total = max(len(jd_skills), 1)
@@ -306,12 +277,7 @@ def _filter_missing_by_jd_text(missing: list[str], jd_text: str) -> tuple[list[s
 
 
 async def detect_skills(resume_text: str, jd_text: str) -> tuple[list[str], list[str]]:
-    taxonomy_map = await get_skill_taxonomy_map_db()
-    local_map = get_skill_taxonomy_map()
-    if local_map:
-        merged_map = dict(local_map)
-        merged_map.update(taxonomy_map)
-        taxonomy_map = merged_map
+    taxonomy_map = await _combined_taxonomy_map()
     if taxonomy_map:
         jd_skills = await collapse_parent_child_skills(_extract_skills_from_map(jd_text, taxonomy_map))
         resume_skills = await collapse_parent_child_skills(_extract_skills_from_map(resume_text, taxonomy_map))
@@ -319,16 +285,102 @@ async def detect_skills(resume_text: str, jd_text: str) -> tuple[list[str], list
         jd_skills = await collapse_parent_child_skills(extract_skills(jd_text))
         resume_skills = await collapse_parent_child_skills(extract_skills(resume_text))
 
+    semantic_resume_matches = await _semantic_resume_match(resume_text, jd_skills)
+    if semantic_resume_matches:
+        resume_skills = _dedupe(resume_skills + semantic_resume_matches)
+    rule_resume_matches = _rule_based_resume_matches(jd_skills, resume_text)
+    if rule_resume_matches:
+        resume_skills = _dedupe(resume_skills + rule_resume_matches)
+
     if not jd_skills:
         jd_skills = list(dict.fromkeys(_tokens(jd_text)))
     if not resume_skills:
         resume_skills = list(dict.fromkeys(_tokens(resume_text)))
 
-    if settings.use_esco:
-        jd_skills = list(dict.fromkeys(jd_skills))
-        resume_skills = list(dict.fromkeys(resume_skills))
+    jd_skills = list(dict.fromkeys(jd_skills))
+    resume_skills = list(dict.fromkeys(resume_skills))
 
     return jd_skills, resume_skills
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for s in items:
+        k = str(s).strip().lower()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(str(s).strip())
+    return out
+
+
+def _resume_chunks(text: str) -> list[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    parts = re.split(r"[\n\r]+|[.!?;:]+", raw)
+    chunks = [p.strip() for p in parts if p and p.strip()]
+    if not chunks:
+        return [raw]
+    return chunks[:40]
+
+
+def _rule_validate_abstract_skill(skill: str, resume_text: str) -> bool:
+    key = " ".join(_WORD_RE.findall(str(skill).lower()))
+    if not key:
+        return False
+    patterns = _ABSTRACT_SKILL_RULES.get(key)
+    if not patterns:
+        return True
+    low = str(resume_text or "").lower()
+    return any(p in low for p in patterns)
+
+
+def _rule_based_resume_matches(jd_skills: list[str], resume_text: str) -> list[str]:
+    matched: list[str] = []
+    for skill in jd_skills:
+        if _rule_validate_abstract_skill(skill, resume_text):
+            matched.append(skill)
+    return _dedupe(matched)
+
+
+async def _semantic_resume_match(resume_text: str, jd_skills: list[str]) -> list[str]:
+    if not resume_text.strip() or not jd_skills:
+        return []
+    provider = get_embedding_provider()
+    if provider is None:
+        return []
+    skills = _dedupe([s for s in jd_skills if str(s).strip()])
+    if not skills:
+        return []
+    chunks = _resume_chunks(resume_text)
+    if not chunks:
+        return []
+    # Limit semantic workload while keeping multilingual rescue behavior.
+    limit = min(max(settings.embedding_candidate_limit, 1), _MAX_EMBEDDING_CANDIDATES)
+    probe_skills = skills[:limit]
+    texts = chunks + probe_skills
+    try:
+        embeddings = await provider.embed_texts(texts)
+    except Exception:  # noqa: BLE001
+        return []
+    if not embeddings or len(embeddings) != len(texts):
+        return []
+    resume_vecs = embeddings[: len(chunks)]
+    skill_vecs = embeddings[len(chunks) :]
+    # Chunk-level matching tends to need a slightly lower threshold than whole-document vectors.
+    threshold = max(0.4, settings.embedding_similarity_threshold - 0.1)
+    matched: list[str] = []
+    for skill, vec in zip(probe_skills, skill_vecs):
+        best = max((_cosine(rv, vec) for rv in resume_vecs), default=0.0)
+        # Stage 1: semantic candidate.
+        if best < threshold:
+            continue
+        # Stage 2: rule validation for abstract skills.
+        if _rule_validate_abstract_skill(skill, resume_text):
+            matched.append(skill)
+    return matched
 
 
 def suggest_occupations(jd_text: str, occupations: list[tuple[str, str]]) -> list[tuple[str, str, float]]:

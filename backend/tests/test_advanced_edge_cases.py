@@ -64,7 +64,7 @@ async def test_embedding_empty_falls_back(monkeypatch):
         jd_text="python docker kubernetes",
         jd_skills_override=None,
     )
-    assert "Fallback token match" in reason
+    assert ("Deterministic taxonomy overlap" in reason) or ("Fallback token match" in reason)
     assert isinstance(missing, list)
     assert match_percent >= 0
 
@@ -84,7 +84,7 @@ def test_prompt_truncation(monkeypatch):
 
     original = config_module.settings.max_prompt_chars
     monkeypatch.setattr(config_module.settings, "max_prompt_chars", 100)
-    prompt = llm_module._build_prompt("a" * 200, "b" * 200, None)
+    prompt = llm_module._build_prompt(["a" * 200], 12.5, "reason")
     assert len(prompt) <= 100
     monkeypatch.setattr(config_module.settings, "max_prompt_chars", original)
 
@@ -101,3 +101,21 @@ def test_extract_skills_prefers_longest_phrase_over_single_token():
     extracted = skill_matcher_module._extract_skills_from_map(text, mapping)
     assert "Social Media Design" in extracted
     assert "social" not in extracted
+
+
+@pytest.mark.asyncio
+async def test_multilingual_leadership_detection():
+    missing, _pct, _reason, _top = await match_skills(
+        resume_text="Bisa memimpin tim besar maupun kecil.",
+        jd_text="Must have leadership.",
+        jd_skills_override=None,
+    )
+    assert "leadership" not in {m.lower() for m in missing}
+
+
+def test_abstract_skill_rule_validation():
+    from app.services import skill_matcher as skill_matcher_module
+
+    assert skill_matcher_module._rule_validate_abstract_skill("leadership", "Bisa mengelola tim besar.")
+    assert not skill_matcher_module._rule_validate_abstract_skill("leadership", "Experienced in backend APIs.")
+    assert skill_matcher_module._rule_validate_abstract_skill("kubernetes", "Kubernetes operator development.")

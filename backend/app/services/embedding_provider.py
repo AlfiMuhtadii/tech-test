@@ -15,7 +15,7 @@ class EmbeddingProvider(Protocol):
 
 
 class OpenAIEmbeddingProvider:
-    name = "openai"
+    name = "openai_compatible"
 
     def __init__(self, api_key: str, base_url: str, model: str):
         self.api_key = api_key
@@ -52,10 +52,11 @@ class OpenAIEmbeddingProvider:
 
 
 def get_embedding_provider() -> EmbeddingProvider | None:
-    if settings.embedding_provider.lower() == "openai":
+    provider = settings.embedding_provider.lower()
+    if provider in {"openai", "compatible", "openai_compatible"}:
         return OpenAIEmbeddingProvider(
-            api_key=settings.openai_api_key,
-            base_url=settings.openai_base_url,
-            model=settings.openai_embedding_model,
+            api_key=settings.embedding_api_key,
+            base_url=settings.embedding_base_url,
+            model=settings.embedding_model,
         )
     return None
