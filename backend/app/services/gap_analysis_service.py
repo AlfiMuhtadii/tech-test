@@ -1,4 +1,5 @@
 import hashlib
+import asyncio
 from typing import Optional
 from datetime import datetime, timezone
 from uuid import UUID
@@ -55,12 +56,6 @@ def _build_result_out(result: GapResult | None) -> GapResultOut | None:
         match_percent=result.match_percent,
         match_reason=result.match_reason,
         top_priority_skills=result.top_priority_skills,
-        hard_skills_missing=result.hard_skills_missing,
-        soft_skills_missing=result.soft_skills_missing,
-        technical_skills_missing=result.technical_skills_missing,
-        transversal_soft_skills_missing=result.transversal_soft_skills_missing,
-        language_skills_missing=result.language_skills_missing,
-        grouping_enabled=settings.use_esco,
     )
 
 
@@ -131,23 +126,25 @@ async def create_or_get_gap_analysis(
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        existing = (await session.execute(stmt)).scalars().first()
-        if existing and existing.status == GapAnalysisStatus.DONE:
-            return GapAnalysisOut(
-                id=existing.id,
-                status=existing.status,
-                result=_build_result_out(existing.gap_result),
-                error_message=existing.error_message,
-                user_message=_user_message_from_status(existing.status, existing.error_message),
-            )
-        if existing:
-            return GapAnalysisOut(
-                id=existing.id,
-                status=existing.status,
-                result=None,
-                error_message=existing.error_message,
-                user_message=_user_message_from_status(existing.status, existing.error_message),
-            )
+        for _ in range(3):
+            existing = (await session.execute(stmt)).scalars().first()
+            if existing and existing.status == GapAnalysisStatus.DONE:
+                return GapAnalysisOut(
+                    id=existing.id,
+                    status=existing.status,
+                    result=_build_result_out(existing.gap_result),
+                    error_message=existing.error_message,
+                    user_message=_user_message_from_status(existing.status, existing.error_message),
+                )
+            if existing:
+                return GapAnalysisOut(
+                    id=existing.id,
+                    status=existing.status,
+                    result=None,
+                    error_message=existing.error_message,
+                    user_message=_user_message_from_status(existing.status, existing.error_message),
+                )
+            await asyncio.sleep(0)
         raise
     await session.refresh(gap_analysis)
 
@@ -191,12 +188,10 @@ async def get_gap_analysis(session: AsyncSession, gap_analysis_id: UUID) -> GapA
             match_percent=result.match_percent,
             match_reason=result.match_reason,
             top_priority_skills=result.top_priority_skills,
-            hard_skills_missing=result.hard_skills_missing,
-            soft_skills_missing=result.soft_skills_missing,
-            technical_skills_missing=result.technical_skills_missing,
-            transversal_soft_skills_missing=result.transversal_soft_skills_missing,
-            language_skills_missing=result.language_skills_missing,
-            grouping_enabled=settings.use_esco,
+            confidence_score=result.confidence_score,
+            decision=result.decision,
+            review_required=result.review_required,
+            review_reasons=result.review_reasons,
         )
         if isinstance(result, GapResult)
         else None

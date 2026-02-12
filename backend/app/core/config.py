@@ -98,12 +98,44 @@ class Settings(BaseModel):
         str(_base_dir / "datasets" / "canonical_skills.txt"),
     )
     use_esco: bool = os.getenv("USE_ESCO", "false").lower() == "true"
+    taxonomy_provider: str = os.getenv(
+        "TAXONOMY_PROVIDER", "esco" if use_esco else "canonical"
+    ).lower()
+    onet_skills_path: str = os.getenv(
+        "ONET_SKILLS_PATH",
+        str(_base_dir / "datasets" / "onet" / "Skills.txt"),
+    )
+    onet_technology_skills_path: str = os.getenv(
+        "ONET_TECHNOLOGY_SKILLS_PATH",
+        str(_base_dir / "datasets" / "onet" / "Technology Skills.txt"),
+    )
+    onet_occupations_path: str = os.getenv(
+        "ONET_OCCUPATIONS_PATH",
+        str(_base_dir / "datasets" / "onet" / "Occupation Data.txt"),
+    )
+    onet_additional_paths: list[str] = [
+        p.strip()
+        for p in os.getenv(
+            "ONET_ADDITIONAL_PATHS",
+            ",".join(
+                [
+                    str(_base_dir / "datasets" / "onet" / "Abilities.txt"),
+                    str(_base_dir / "datasets" / "onet" / "Knowledge.txt"),
+                    str(_base_dir / "datasets" / "onet" / "Work Activities.txt"),
+                    str(_base_dir / "datasets" / "onet" / "Work Styles.txt"),
+                    str(_base_dir / "datasets" / "onet" / "Interests.txt"),
+                    str(_base_dir / "datasets" / "onet" / "Task Statements.txt"),
+                ]
+            ),
+        ).split(",")
+        if p.strip()
+    ]
+    onet_weight_general: float = float(os.getenv("ONET_WEIGHT_GENERAL", "1.0"))
+    onet_weight_technology: float = float(os.getenv("ONET_WEIGHT_TECHNOLOGY", "1.25"))
     embedding_provider: str = os.getenv("EMBEDDING_PROVIDER", "none")
     openai_embedding_model: str = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
     embedding_similarity_threshold: float = float(os.getenv("EMBEDDING_SIM_THRESHOLD", "0.55"))
     embedding_candidate_limit: int = int(os.getenv("EMBEDDING_CANDIDATE_LIMIT", "250"))
-    translate_enabled: bool = os.getenv("TRANSLATE_ENABLED", "false").lower() == "true"
-    translate_target_lang: str = os.getenv("TRANSLATE_TARGET_LANG", "en")
     esco_cache_ttl_seconds: int = int(os.getenv("ESCO_CACHE_TTL_SECONDS", "300"))
     max_prompt_chars: int = int(os.getenv("MAX_PROMPT_CHARS", "60000"))
 

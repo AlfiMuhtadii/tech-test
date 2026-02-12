@@ -6,6 +6,8 @@ from app.models.esco import (
     EscoSkillHierarchy,
     EscoLanguageSkill,
 )
+from app.models.onet import OnetSkill, OnetGeneralSkill, OnetTechnologySkill
+from app.models.skill_ontology import SkillCanonical, SkillAlias, SkillRelation
 
 __all__ = [
     "GapAnalysis",
@@ -16,4 +18,10 @@ __all__ = [
     "EscoSkillGroup",
     "EscoSkillHierarchy",
     "EscoLanguageSkill",
+    "OnetSkill",
+    "OnetGeneralSkill",
+    "OnetTechnologySkill",
+    "SkillCanonical",
+    "SkillAlias",
+    "SkillRelation",
 ]

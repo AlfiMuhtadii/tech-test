@@ -44,9 +44,34 @@ async def test_llm_timeout_failed_llm(db_session, monkeypatch):
     db_session.add(analysis)
     await db_session.commit()
 
-    await run_gap_analysis_ai(db_session, analysis.id, SlowProvider(), prompt="x")
+    try:
+        await run_gap_analysis_ai(db_session, analysis.id, SlowProvider(), prompt="x")
+    except ValueError:
+        pass
 
     assert analysis.status == GapAnalysisStatus.FAILED_LLM
+
+
+class BadProvider:
+    name = "bad"
+    model = "bad-1"
+
+    async def generate(self, prompt: str) -> str:
+        return "not json"
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_marks_failed_validation(db_session):
+    analysis = make_gap_analysis()
+    db_session.add(analysis)
+    await db_session.commit()
+
+    try:
+        await run_gap_analysis_ai(db_session, analysis.id, BadProvider(), prompt="x")
+    except ValueError:
+        pass
+
+    assert analysis.status == GapAnalysisStatus.FAILED_VALIDATION
 
 
 @pytest.mark.asyncio

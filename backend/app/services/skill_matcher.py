@@ -6,9 +6,15 @@ from typing import Iterable
 
 from app.core.config import settings
 from app.services.embedding_provider import get_embedding_provider
-from app.services.skill_taxonomy import extract_missing_skills, extract_skills, get_skill_taxonomy, get_skill_taxonomy_map_db
-from app.services.esco_repository import get_soft_skill_labels, get_language_skill_labels
-from app.db.session import AsyncSessionLocal
+from app.services.skill_taxonomy import (
+    extract_missing_skills,
+    extract_skills,
+    get_onet_skill_kind_map_db,
+    get_skill_taxonomy,
+    get_skill_taxonomy_map,
+    get_skill_taxonomy_map_db,
+)
+from app.services.skill_ontology import collapse_parent_child_skills
 
 
 _WORD_RE = re.compile(r"[a-z0-9\+\#\-\.]+")
@@ -16,9 +22,48 @@ _SKILL_STOPWORDS = {"on", "of", "and", "the", "for", "to", "in", "with", "as", "
 _MAX_EMBEDDING_CANDIDATES = 500
 
 
-def _tokens(text: str) -> list[str]:
+def _weight_general() -> float:
+    return settings.onet_weight_general if settings.onet_weight_general > 0 else 1.0
+
+
+def _weight_technology() -> float:
+    return settings.onet_weight_technology if settings.onet_weight_technology > 0 else 1.25
+
+
+def _short_tokens_from_terms(terms: Iterable[str]) -> set[str]:
+    allowed: set[str] = set()
+    for term in terms:
+        for token in _WORD_RE.findall((term or "").lower()):
+            if not token or token in _SKILL_STOPWORDS or token.isdigit():
+                continue
+            if len(token) < 3 or "#" in token or "+" in token:
+                allowed.add(token)
+    return allowed
+
+
+def _short_tokens_from_mapping(mapping: dict[str, str]) -> set[str]:
+    return _short_tokens_from_terms(mapping.keys())
+
+
+def _tokens(text: str, allowed_short: set[str] | None = None) -> list[str]:
     raw = _WORD_RE.findall(text.lower())
-    return [t for t in raw if len(t) >= 3]
+    out: list[str] = []
+    allowed_short = allowed_short or set()
+    for t in raw:
+        if not t or t in _SKILL_STOPWORDS:
+            continue
+        if t.isdigit():
+            continue
+        if len(t) >= 3:
+            out.append(t)
+            continue
+        if t in allowed_short:
+            out.append(t)
+            continue
+        # Preserve symbol-based short tech tokens like c++, c#, f#
+        if ("#" in t or "+" in t) and len(t) >= 2:
+            out.append(t)
+    return out
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -32,61 +77,84 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
+def _weighted_match_percent(
+    jd_skills: list[str],
+    missing: list[str],
+    kind_map: dict[str, str] | None = None,
+) -> float:
+    if not jd_skills:
+        return 0.0
+    kind_map = kind_map or {}
+    missing_keys = {s.lower() for s in missing}
+    total_weight = 0.0
+    missing_weight = 0.0
+    for s in jd_skills:
+        kind = kind_map.get(s.lower(), "general")
+        weight = _weight_technology() if kind == "technology" else _weight_general()
+        total_weight += weight
+        if s.lower() in missing_keys:
+            missing_weight += weight
+    if total_weight <= 0:
+        return 0.0
+    return round((1 - (missing_weight / total_weight)) * 100, 2)
+
+
 async def match_skills(
     resume_text: str,
     jd_text: str,
     jd_skills_override: list[str] | None = None,
-) -> tuple[list[str], float, str, list[str], list[str], list[str], list[str]]:
+) -> tuple[list[str], float, str, list[str]]:
+    use_onet_weight = settings.taxonomy_provider in {"onet", "hybrid"}
+    onet_kind_map = await get_onet_skill_kind_map_db() if use_onet_weight else {}
     if jd_skills_override:
-        jd_skills = [s.strip() for s in jd_skills_override if s.strip()]
-        resume_skills = set(extract_skills(resume_text))
+        jd_skills = await collapse_parent_child_skills([s.strip() for s in jd_skills_override if s.strip()])
+        resume_detected = await collapse_parent_child_skills(extract_skills(resume_text))
+        resume_skills = set(resume_detected)
         matched = [s for s in jd_skills if s in resume_skills]
         missing = [s for s in jd_skills if s not in resume_skills]
         missing, removed = _filter_missing_by_resume_text(missing, resume_text)
-        total = max(len(jd_skills), 1)
-        match_percent = round((1 - (len(missing) / total)) * 100, 2)
+        if use_onet_weight:
+            match_percent = _weighted_match_percent(jd_skills, missing, onet_kind_map)
+        else:
+            total = max(len(jd_skills), 1)
+            match_percent = round((1 - (len(missing) / total)) * 100, 2)
         reason = "HR override used for JD skills."
+        if use_onet_weight:
+            reason = f"{reason} Weighted by O*NET skill kind."
         if removed:
             reason = f"{reason} Resume text filter applied."
-        top = _top_priority_from_matches(matched, jd_text)
-        technical, transversal_soft, language = (
-            await _split_skill_categories(missing) if settings.use_esco else (missing, [], [])
-        )
-        missing, match_percent, reason = await _apply_language_requirements(
-            missing, total, jd_text, resume_text, reason
-        )
-        technical, transversal_soft, language = (
-            await _split_skill_categories(missing) if settings.use_esco else (missing, [], [])
-        )
-        return missing, match_percent, reason, top, technical, transversal_soft, language
+        top = _top_priority_from_matches(matched, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
+        return missing, match_percent, reason, top
     taxonomy_map = await get_skill_taxonomy_map_db()
     if taxonomy_map:
         taxonomy_jd = _extract_skills_from_map(jd_text, taxonomy_map)
     else:
         taxonomy_jd = extract_skills(jd_text)
     if taxonomy_jd:
+        taxonomy_jd = await collapse_parent_child_skills(taxonomy_jd)
         if taxonomy_map:
-            taxonomy_resume = set(_extract_skills_from_map(resume_text, taxonomy_map))
+            taxonomy_resume_list = await collapse_parent_child_skills(_extract_skills_from_map(resume_text, taxonomy_map))
+            taxonomy_resume = set(taxonomy_resume_list)
         else:
-            taxonomy_resume = set(extract_skills(resume_text))
+            taxonomy_resume_list = await collapse_parent_child_skills(extract_skills(resume_text))
+            taxonomy_resume = set(taxonomy_resume_list)
         if taxonomy_resume:
             matched = [s for s in taxonomy_jd if s in taxonomy_resume]
             missing = [s for s in taxonomy_jd if s not in taxonomy_resume]
             missing, removed_jd = _filter_missing_by_jd_text(missing, jd_text)
             missing, removed = _filter_missing_by_resume_text(missing, resume_text)
             total = max(len(taxonomy_jd), 1)
-            match_percent = round((1 - (len(missing) / total)) * 100, 2)
+            if use_onet_weight:
+                match_percent = _weighted_match_percent(taxonomy_jd, missing, onet_kind_map)
+            else:
+                match_percent = round((1 - (len(missing) / total)) * 100, 2)
             reason = f"ESCO taxonomy matched {total - len(missing)} of {total} JD skills."
+            if use_onet_weight:
+                reason = "Ontology taxonomy weighted match applied."
             if removed or removed_jd:
                 reason = f"{reason} Resume text filter applied."
-            top = _top_priority_from_matches(matched, jd_text)
-            missing, match_percent, reason = await _apply_language_requirements(
-                missing, total, jd_text, resume_text, reason
-            )
-            technical, transversal_soft, language = (
-                await _split_skill_categories(missing) if settings.use_esco else (missing, [], [])
-            )
-            return missing, match_percent, reason, top, technical, transversal_soft, language
+            top = _top_priority_from_matches(matched, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
+            return missing, match_percent, reason, top
 
         # Fallback: token overlap between JD skills and resume text
         resume_tokens = set(_tokens(resume_text))
@@ -95,18 +163,17 @@ async def match_skills(
         missing, removed_jd = _filter_missing_by_jd_text(missing, jd_text)
         missing, removed = _filter_missing_by_resume_text(missing, resume_text)
         total = max(len(taxonomy_jd), 1)
-        match_percent = round((1 - (len(missing) / total)) * 100, 2)
+        if use_onet_weight:
+            match_percent = _weighted_match_percent(taxonomy_jd, missing, onet_kind_map)
+        else:
+            match_percent = round((1 - (len(missing) / total)) * 100, 2)
         reason = f"ESCO JD skills matched by token overlap; {total - len(missing)} of {total}."
+        if use_onet_weight:
+            reason = "Ontology token-overlap weighted match applied."
         if removed or removed_jd:
             reason = f"{reason} Resume text filter applied."
-        top = _top_priority_from_matches(matched, jd_text)
-        missing, match_percent, reason = await _apply_language_requirements(
-            missing, total, jd_text, resume_text, reason
-        )
-        technical, transversal_soft, language = (
-            await _split_skill_categories(missing) if settings.use_esco else (missing, [], [])
-        )
-        return missing, match_percent, reason, top, technical, transversal_soft, language
+        top = _top_priority_from_matches(matched, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
+        return missing, match_percent, reason, top
 
     provider = get_embedding_provider()
     if provider is None:
@@ -143,23 +210,23 @@ async def match_skills(
     missing, removed_jd = _filter_missing_by_jd_text(missing, jd_text)
     missing, removed = _filter_missing_by_resume_text(missing, resume_text)
     total = max(matched + len(missing), 1)
-    match_percent = round((matched / total) * 100, 2)
+    if use_onet_weight:
+        matched_plus_missing = matched_skills + missing
+        match_percent = _weighted_match_percent(matched_plus_missing, missing, onet_kind_map)
+    else:
+        match_percent = round((matched / total) * 100, 2)
     reason = f"Embedding match on {total} candidate skills; {len(missing)} missing identified."
+    if use_onet_weight:
+        reason = f"{reason} Weighted by O*NET skill kind."
     if removed or removed_jd:
         reason = f"{reason} Resume text filter applied."
-    top = _top_priority_from_matches(matched_skills, jd_text)
-    missing, match_percent, reason = await _apply_language_requirements(
-        missing, total, jd_text, resume_text, reason
-    )
-    technical, transversal_soft, language = (
-        await _split_skill_categories(missing) if settings.use_esco else (missing, [], [])
-    )
-    return missing, match_percent, reason, top, technical, transversal_soft, language
+    top = _top_priority_from_matches(matched_skills, jd_text, kind_map=onet_kind_map if use_onet_weight else None)
+    return missing, match_percent, reason, top
 
 
 async def _fallback_token_match(
     resume_text: str, jd_text: str
-) -> tuple[list[str], float, str, list[str], list[str], list[str], list[str]]:
+) -> tuple[list[str], float, str, list[str]]:
     taxonomy_map = await get_skill_taxonomy_map_db()
     if taxonomy_map:
         jd_skills = _extract_skills_from_map(jd_text, taxonomy_map)
@@ -172,6 +239,8 @@ async def _fallback_token_match(
         jd_skills = list(dict.fromkeys(_tokens(jd_text)))
     if not resume_skills:
         resume_skills = set(_tokens(resume_text))
+    jd_skills = await collapse_parent_child_skills(jd_skills)
+    resume_skills = set(await collapse_parent_child_skills(list(resume_skills)))
 
     matched = [s for s in jd_skills if s in resume_skills]
     missing = [s for s in jd_skills if s not in resume_skills]
@@ -183,16 +252,7 @@ async def _fallback_token_match(
     if removed or removed_jd:
         reason = f"{reason} Resume text filter applied."
     top = _top_priority_from_matches(matched, jd_text)
-    technical, transversal_soft, language = (
-        await _split_skill_categories(missing) if settings.use_esco else (missing, [], [])
-    )
-    missing, match_percent, reason = await _apply_language_requirements(
-        missing, total, jd_text, resume_text, reason
-    )
-    technical, transversal_soft, language = (
-        await _split_skill_categories(missing) if settings.use_esco else (missing, [], [])
-    )
-    return missing, match_percent, reason, top, technical, transversal_soft, language
+    return missing, match_percent, reason, top
 
 
 def _skill_in_tokens(skill: str, tokens: set[str]) -> bool:
@@ -216,7 +276,8 @@ def _contains_skill_phrase(text: str, skill: str) -> bool:
 def _filter_missing_by_resume_text(missing: list[str], resume_text: str) -> tuple[list[str], int]:
     if not missing:
         return missing, 0
-    resume_tokens = set(_tokens(resume_text))
+    allowed_short = _short_tokens_from_terms(missing)
+    resume_tokens = set(_tokens(resume_text, allowed_short=allowed_short))
     resume_text_norm = " ".join(_WORD_RE.findall(resume_text.lower()))
     filtered: list[str] = []
     removed = 0
@@ -231,7 +292,8 @@ def _filter_missing_by_resume_text(missing: list[str], resume_text: str) -> tupl
 def _filter_missing_by_jd_text(missing: list[str], jd_text: str) -> tuple[list[str], int]:
     if not missing:
         return missing, 0
-    jd_tokens = set(_tokens(jd_text))
+    allowed_short = _short_tokens_from_terms(missing)
+    jd_tokens = set(_tokens(jd_text, allowed_short=allowed_short))
     jd_text_norm = " ".join(_WORD_RE.findall(jd_text.lower()))
     filtered: list[str] = []
     removed = 0
@@ -245,12 +307,17 @@ def _filter_missing_by_jd_text(missing: list[str], jd_text: str) -> tuple[list[s
 
 async def detect_skills(resume_text: str, jd_text: str) -> tuple[list[str], list[str]]:
     taxonomy_map = await get_skill_taxonomy_map_db()
+    local_map = get_skill_taxonomy_map()
+    if local_map:
+        merged_map = dict(local_map)
+        merged_map.update(taxonomy_map)
+        taxonomy_map = merged_map
     if taxonomy_map:
-        jd_skills = _extract_skills_from_map(jd_text, taxonomy_map)
-        resume_skills = _extract_skills_from_map(resume_text, taxonomy_map)
+        jd_skills = await collapse_parent_child_skills(_extract_skills_from_map(jd_text, taxonomy_map))
+        resume_skills = await collapse_parent_child_skills(_extract_skills_from_map(resume_text, taxonomy_map))
     else:
-        jd_skills = extract_skills(jd_text)
-        resume_skills = extract_skills(resume_text)
+        jd_skills = await collapse_parent_child_skills(extract_skills(jd_text))
+        resume_skills = await collapse_parent_child_skills(extract_skills(resume_text))
 
     if not jd_skills:
         jd_skills = list(dict.fromkeys(_tokens(jd_text)))
@@ -258,10 +325,8 @@ async def detect_skills(resume_text: str, jd_text: str) -> tuple[list[str], list
         resume_skills = list(dict.fromkeys(_tokens(resume_text)))
 
     if settings.use_esco:
-        jd_lang = await _detect_language_skills(jd_text)
-        resume_lang = await _detect_language_skills(resume_text)
-        jd_skills = list(dict.fromkeys(jd_skills + jd_lang))
-        resume_skills = list(dict.fromkeys(resume_skills + resume_lang))
+        jd_skills = list(dict.fromkeys(jd_skills))
+        resume_skills = list(dict.fromkeys(resume_skills))
 
     return jd_skills, resume_skills
 
@@ -345,10 +410,11 @@ def _candidate_skills(jd_text: str) -> list[str]:
 
 
 def _extract_skills_from_map(text: str, mapping: dict[str, str]) -> list[str]:
-    tokens = _tokens(text)
+    short_tokens = _short_tokens_from_mapping(mapping)
+    tokens = _tokens(text, allowed_short=short_tokens)
     if not tokens:
         return []
-    max_n = 4
+    max_n = 6
     found: list[str] = []
     seen = set()
     words = list(tokens)
@@ -363,94 +429,28 @@ def _extract_skills_from_map(text: str, mapping: dict[str, str]) -> list[str]:
     return found
 
 
-def _top_priority_from_matches(matched_skills: list[str], jd_text: str, limit: int = 5) -> list[str]:
+def _top_priority_from_matches(
+    matched_skills: list[str],
+    jd_text: str,
+    limit: int = 5,
+    kind_map: dict[str, str] | None = None,
+) -> list[str]:
     if not matched_skills:
         return []
+    kind_map = kind_map or {}
     lower = jd_text.lower()
-    scores: list[tuple[str, int]] = []
+    scores: list[tuple[str, float]] = []
     for s in matched_skills:
         count = lower.count(s.lower())
-        scores.append((s, count))
+        kind = kind_map.get(s.lower(), "general")
+        kind_weight = _weight_technology() if kind == "technology" else _weight_general()
+        scores.append((s, count * kind_weight))
     scores.sort(key=lambda x: x[1], reverse=True)
     top = [s for s, c in scores if c > 0]
     return top[:limit] if top else matched_skills[:limit]
 
 
-async def _split_skill_categories(
-    skills: list[str],
-) -> tuple[list[str], list[str], list[str]]:
-    if not skills:
-        return [], [], []
-    async with AsyncSessionLocal() as session:
-        soft_labels = await get_soft_skill_labels(session)
-        lang_labels = await get_language_skill_labels(session)
-        soft_labels = soft_labels | lang_labels
-    transversal_soft: list[str] = []
-    technical: list[str] = []
-    language: list[str] = []
-    for s in skills:
-        sl = " ".join(_WORD_RE.findall(s.lower()))
-        if sl in lang_labels or any(l in sl or sl in l for l in lang_labels):
-            language.append(s)
-        elif sl in soft_labels:
-            transversal_soft.append(s)
-        else:
-            technical.append(s)
-    return technical, transversal_soft, language
 
-
-async def _detect_language_skills(text: str) -> list[str]:
-    t = " ".join(_WORD_RE.findall(text.lower()))
-    if not t:
-        return []
-    t_tokens = t.split()
-    t_token_set = set(t_tokens)
-    if len(t_tokens) > 1200:
-        # skip fuzzy matching for very long texts to avoid heavy Levenshtein cost
-        t_tokens = t_tokens[:1200]
-        t_token_set = set(t_tokens)
-    async with AsyncSessionLocal() as session:
-        lang_labels = await get_language_skill_labels(session)
-    if not lang_labels:
-        return []
-    found: list[str] = []
-    for label in lang_labels:
-        if not label:
-            continue
-        if len(label) < 4:
-            continue
-        l_tokens = label.split()
-        if len(l_tokens) > 1:
-            if all(lt in t_token_set for lt in l_tokens):
-                found.append(label)
-            continue
-        target = l_tokens[0]
-        if target in t_token_set:
-            found.append(label)
-            continue
-        if len(t_tokens) <= 1200 and len(target) >= 6 and _fuzzy_contains(t, label):
-            found.append(label)
-    return list(dict.fromkeys(found))
-
-
-async def _apply_language_requirements(
-    missing: list[str],
-    total: int,
-    jd_text: str,
-    resume_text: str,
-    reason: str,
-) -> tuple[list[str], float, str]:
-    jd_lang = await _detect_language_skills(jd_text)
-    resume_lang = await _detect_language_skills(resume_text)
-    if not jd_lang:
-        return missing, round((1 - (len(missing) / max(total, 1))) * 100, 2), reason
-    missing_lang = [l for l in jd_lang if l not in resume_lang]
-    if missing_lang:
-        missing = missing + [l for l in missing_lang if l not in missing]
-        total = total + len(jd_lang)
-        reason = f"{reason} Language requirements applied."
-    match_percent = round((1 - (len(missing) / max(total, 1))) * 100, 2)
-    return missing, match_percent, reason
 
 
 def _levenshtein(a: str, b: str) -> int:

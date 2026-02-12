@@ -7,12 +7,6 @@ import { apiGet, apiPost } from "@/lib/api";
 type GapResult = {
   missing_skills: string[];
   top_priority_skills: string[];
-  hard_skills_missing: string[];
-  soft_skills_missing: string[];
-  technical_skills_missing?: string[];
-  transversal_soft_skills_missing?: string[];
-  language_skills_missing?: string[];
-  grouping_enabled?: boolean;
   action_steps: { title: string; why: string; deliverable: string }[];
   interview_questions: {
     question: string;
@@ -54,7 +48,6 @@ export default function HomePage() {
   const [resumeSkills, setResumeSkills] = useState<string[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [occupationSuggestions, setOccupationSuggestions] = useState<OccupationSuggestion[]>([]);
-  const [missingTab, setMissingTab] = useState<"all" | "technical" | "soft" | "language">("all");
   const [fetchErrors, setFetchErrors] = useState(0);
 
   const fetchStatus = useCallback(async (id: string) => {
@@ -64,6 +57,13 @@ export default function HomePage() {
     setUserMessage(data.user_message ?? null);
     return data.status;
   }, []);
+  const parseApiStatus = (err: unknown): number | null => {
+    if (!err || typeof err !== "object") return null;
+    const msg = (err as Error).message ?? "";
+    const match = msg.match(/API error:\s*(\d+)/i);
+    if (!match) return null;
+    return Number(match[1]);
+  };
 
   useEffect(() => {
     const saved = typeof window !== "undefined" ? localStorage.getItem("gap_analysis_id") : null;
@@ -85,6 +85,18 @@ export default function HomePage() {
         setError(null);
         if (s !== "PENDING") return;
       } catch (e) {
+        const statusCode = parseApiStatus(e);
+        if (statusCode === 404) {
+          setError("Analysis not found. It may have been deleted.");
+          setStatus(null);
+          setResult(null);
+          setUserMessage(null);
+          setAnalysisId(null);
+          if (typeof window !== "undefined") {
+            localStorage.removeItem("gap_analysis_id");
+          }
+          return;
+        }
         attempt += 1;
         setFetchErrors((prev) => prev + 1);
         setError("Failed to fetch status. Retrying...");
@@ -171,13 +183,30 @@ export default function HomePage() {
     }
   };
 
-  const technicalMissing = result?.technical_skills_missing ?? result?.hard_skills_missing ?? [];
-  const softMissing =
-    result?.transversal_soft_skills_missing ?? result?.soft_skills_missing ?? [];
-  const languageMissing = result?.language_skills_missing ?? [];
-  const hasCategorizedMissing =
-    (technicalMissing?.length ?? 0) + (softMissing?.length ?? 0) + (languageMissing?.length ?? 0) >
-    0;
+  const missingSkillsRaw = result?.missing_skills;
+  let missingSkills: string[] = [];
+  if (Array.isArray(missingSkillsRaw)) {
+    missingSkills = missingSkillsRaw;
+  } else if (typeof missingSkillsRaw === "string") {
+    try {
+      const parsed = JSON.parse(missingSkillsRaw);
+      if (Array.isArray(parsed)) {
+        missingSkills = parsed;
+      } else if (missingSkillsRaw.trim()) {
+        missingSkills = [missingSkillsRaw];
+      }
+    } catch {
+      if (missingSkillsRaw.trim()) {
+        missingSkills = [missingSkillsRaw];
+      }
+    }
+  } else if (missingSkillsRaw && typeof missingSkillsRaw === "object") {
+    const maybe = (missingSkillsRaw as { missing_skills?: string[]; skills?: string[] }).missing_skills ??
+      (missingSkillsRaw as { skills?: string[] }).skills;
+    if (Array.isArray(maybe)) {
+      missingSkills = maybe;
+    }
+  }
   const questionsMarkdown =
     result?.interview_questions
       ?.map(
@@ -440,6 +469,13 @@ export default function HomePage() {
         {userMessage && (
           <div className="text-sm text-[var(--danger)]">{userMessage}</div>
         )}
+        {result === null && status && status !== "PENDING" && (
+          <div className="text-sm text-[var(--danger)]">
+            {status === "FAILED_LLM" || status === "FAILED_VALIDATION"
+              ? "Processing failed. Please retry."
+              : null}
+          </div>
+        )}
       </section>
 
       {result && (
@@ -456,116 +492,22 @@ export default function HomePage() {
             </div>
 
             <div className="rounded-2xl border border-[var(--border)] bg-white/80 p-5 shadow-sm backdrop-blur">
-              {hasCategorizedMissing && (
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                      missingTab === "all"
-                        ? "bg-[var(--brand)] text-white"
-                        : "bg-slate-100 text-slate-700"
-                    }`}
-                    onClick={() => setMissingTab("all")}
-                  >
-                    All
-                  </button>
-                  <button
-                    className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                      missingTab === "technical"
-                        ? "bg-[var(--brand)] text-white"
-                        : "bg-slate-100 text-slate-700"
-                    }`}
-                    onClick={() => setMissingTab("technical")}
-                  >
-                    Technical
-                  </button>
-                  <button
-                    className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                      missingTab === "soft"
-                        ? "bg-[var(--brand)] text-white"
-                        : "bg-slate-100 text-slate-700"
-                    }`}
-                    onClick={() => setMissingTab("soft")}
-                  >
-                    Transversal
-                  </button>
-                  <button
-                    className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                      missingTab === "language"
-                        ? "bg-[var(--brand)] text-white"
-                        : "bg-slate-100 text-slate-700"
-                    }`}
-                    onClick={() => setMissingTab("language")}
-                  >
-                    Language
-                  </button>
-                </div>
-              )}
               <div className="mt-4 space-y-3">
                 <h2 className="text-lg font-semibold text-[var(--text)]">Missing Skills</h2>
-                {!hasCategorizedMissing && (
-                  <div className="flex flex-wrap gap-2">
-                    {(result?.missing_skills ?? []).map((skill, i) => (
-                      <span
-                        key={`${skill}-${i}`}
-                        className="fade-in-up rounded-full border border-red-100 bg-red-50 px-3 py-1 text-xs font-semibold text-[var(--danger)]"
-                      >
-                        {skill}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {hasCategorizedMissing && missingTab === "all" && (
-                  <div className="flex flex-wrap gap-2">
-                    {result.missing_skills.map((skill, i) => (
-                      <span
-                        key={`${skill}-${i}`}
-                        className="fade-in-up rounded-full border border-red-100 bg-red-50 px-3 py-1 text-xs font-semibold text-[var(--danger)]"
-                      >
-                        {skill}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {hasCategorizedMissing && missingTab === "technical" && (
-                  <div className="flex flex-wrap gap-2">
-                    {technicalMissing.map((skill, i) => (
-                      <span
-                        key={`${skill}-${i}`}
-                        className="fade-in-up rounded-full border border-red-100 bg-red-50 px-3 py-1 text-xs font-semibold text-[var(--danger)]"
-                      >
-                        {skill}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {hasCategorizedMissing && missingTab === "soft" && (
-                  <div className="flex flex-wrap gap-2">
-                    {softMissing.map((skill, i) => (
-                      <span
-                        key={`${skill}-${i}`}
-                        className="fade-in-up rounded-full border border-red-100 bg-red-50 px-3 py-1 text-xs font-semibold text-[var(--danger)]"
-                      >
-                        {skill}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {hasCategorizedMissing && missingTab === "language" && (
-                  <div className="flex flex-wrap gap-2">
-                    {languageMissing.map((skill, i) => (
-                      <span
-                        key={`${skill}-${i}`}
-                        className="fade-in-up rounded-full border border-red-100 bg-red-50 px-3 py-1 text-xs font-semibold text-[var(--danger)]"
-                      >
-                        {skill}
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <div className="flex flex-wrap gap-2">
+                  {missingSkills.map((skill, i) => (
+                    <span
+                      key={`${skill}-${i}`}
+                      className="fade-in-up rounded-full border border-red-100 bg-red-50 px-3 py-1 text-xs font-semibold text-[var(--danger)]"
+                    >
+                      {skill}
+                    </span>
+                  ))}
+                </div>
               </div>
             </div>
 
-            {result?.grouping_enabled && occupationSuggestions.length > 0 && (
+            {occupationSuggestions.length > 0 && (
               <div className="rounded-2xl border border-[var(--border)] bg-white/80 p-5 shadow-sm backdrop-blur">
                 <h2 className="text-lg font-semibold text-[var(--text)]">Suggested Occupations</h2>
                 <div className="mt-3 flex flex-wrap gap-2">

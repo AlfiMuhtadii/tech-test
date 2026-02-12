@@ -13,24 +13,23 @@ from app.services.gap_analysis_ai import run_gap_analysis_ai, LlmProvider
 from app.services.skill_matcher import match_skills, detect_skills
 
 
-def _infer_context(jd_text: str) -> str:
-    jd = jd_text.lower()
-    tags: list[str] = []
-    if "saas" in jd:
-        tags.append("SaaS")
-    if "erp" in jd:
-        tags.append("ERP")
-    if "microservice" in jd or "microservices" in jd:
-        tags.append("microservices")
-    if "api" in jd or "grpc" in jd or "rest" in jd:
-        tags.append("API services")
-    if "data" in jd:
-        tags.append("data workflows")
-    if "cloud" in jd or "aws" in jd or "gcp" in jd or "azure" in jd:
-        tags.append("cloud deployment")
-    if tags:
-        return " and ".join(tags[:3])
-    return "backend systems"
+def _context_terms(jd_text: str, missing: list[str]) -> list[str]:
+    tokens = re.findall(r"[a-zA-Z0-9\+#\.\-]{3,}", jd_text.lower())
+    stop = {
+        "and", "the", "with", "for", "to", "in", "of", "that", "this", "from",
+        "will", "have", "has", "are", "you", "your", "our", "role", "job",
+        "candidate", "required", "requirements", "responsibilities", "experience",
+    }
+    missing_tokens = {t for m in missing for t in re.findall(r"[a-zA-Z0-9\+#\.\-]{2,}", m.lower())}
+    out: list[str] = []
+    for t in tokens:
+        if t in stop or t in missing_tokens:
+            continue
+        if t not in out:
+            out.append(t)
+        if len(out) >= 6:
+            break
+    return out
 
 
 def _rank_missing_skills(missing: list[str], jd_text: str) -> list[str]:
@@ -57,28 +56,47 @@ def _rank_missing_skills(missing: list[str], jd_text: str) -> list[str]:
 
 
 def _build_action_steps(missing: list[str], jd_text: str) -> list[dict[str, str]]:
-    context = _infer_context(jd_text)
+    context_terms = _context_terms(jd_text, missing)
+    contexts = [
+        "real production workflow",
+        "core role requirement",
+        "end-to-end implementation",
+    ]
+    if context_terms:
+        contexts = [f"{context_terms[i % len(context_terms)]} workflow" for i in range(3)]
     steps: list[dict[str, str]] = []
-    for skill in missing[:3]:
+    source = missing[:3] if missing else ["target skill"]
+    while len(source) < 3:
+        source.append(source[-1])
+    for i, skill in enumerate(source[:3]):
         steps.append(
             {
-                "title": f"Build a {context} module using {skill}",
-                "why": f"Demonstrates practical use of {skill} in a {context} context.",
-                "deliverable": f"A small, reviewable project or case study showing {skill} applied to {context}.",
+                "title": f"Implement {skill} in a {contexts[i]}",
+                "why": f"Demonstrates practical competency with {skill} aligned to the JD.",
+                "deliverable": f"A reviewable artifact that uses {skill} in a {contexts[i]} with tests and documentation.",
             }
         )
     return steps
 
 
 def _build_interview_questions(missing: list[str], jd_text: str) -> list[dict[str, str]]:
-    context = _infer_context(jd_text)
+    context_terms = _context_terms(jd_text, missing)
+    role_context = context_terms[0] if context_terms else "the role scope"
     questions: list[dict[str, str]] = []
-    for skill in missing[:3]:
+    source = missing[:3] if missing else ["target skill"]
+    while len(source) < 3:
+        source.append(source[-1])
+    prompts = [
+        "Walk through a recent decision where you applied",
+        "What failure modes do you watch when implementing",
+        "How would you design, test, and deploy",
+    ]
+    for i, skill in enumerate(source[:3]):
         questions.append(
             {
-                "question": f"Explain how you would apply {skill} in a {context} system.",
+                "question": f"{prompts[i]} {skill} in {role_context}?",
                 "focus_gap": skill,
-                "what_good_looks_like": f"Clear tradeoffs, implementation details, and impact using {skill}.",
+                "what_good_looks_like": f"Concrete tradeoffs, implementation detail, and measurable impact with {skill}.",
             }
         )
     return questions
@@ -234,26 +252,30 @@ class HeuristicProvider:
     model = "heuristic-v1"
 
     async def generate(self, prompt: str) -> str:
-        resume_text, jd_text = _extract_payload(prompt)
-        override = _extract_override(prompt)
-        (
-            missing,
-            match_percent,
-            match_reason,
-            top_priority,
-            technical_missing,
-            transversal_missing,
-            language_missing,
-        ) = await match_skills(resume_text, jd_text, override)
+        missing = _extract_missing_from_prompt(prompt)
+        match_percent, match_reason = _extract_score_from_prompt(prompt)
+        top_priority = missing[:3]
+        _, jd_text = _extract_payload(prompt)
 
         if not missing:
-            resume_tokens = _extract_tokens(resume_text)
-            jd_tokens = _extract_tokens(jd_text)
+            resume_text, jd_text = _extract_payload(prompt)
+            override = _extract_override(prompt)
+            (
+                missing,
+                match_percent,
+                match_reason,
+                top_priority,
+            ) = await match_skills(resume_text, jd_text, override)
+
+        if not missing:
+            jd_detected, resume_detected = await detect_skills(resume_text, jd_text)
+            jd_tokens = [s for s in jd_detected if str(s).strip()]
+            resume_tokens = {str(s).strip().lower() for s in resume_detected if str(s).strip()}
             if not jd_tokens:
                 match_percent = 0.0
                 match_reason = "No skills extracted from JD; match percent not reliable."
             else:
-                missing = [t for t in jd_tokens if t not in resume_tokens]
+                missing = [t for t in jd_tokens if str(t).strip().lower() not in resume_tokens]
                 total = max(len(jd_tokens), 1)
                 match_percent = round((1 - (len(missing) / total)) * 100, 2)
                 match_reason = (
@@ -271,11 +293,6 @@ class HeuristicProvider:
             {
                 "missing_skills": missing,
                 "top_priority_skills": top_priority,
-                "hard_skills_missing": technical_missing,
-                "soft_skills_missing": transversal_missing + language_missing,
-                "technical_skills_missing": technical_missing,
-                "transversal_soft_skills_missing": transversal_missing,
-                "language_skills_missing": language_missing,
                 "action_steps": steps,
                 "interview_questions": questions,
                 "roadmap_markdown": roadmap.strip(),
@@ -283,26 +300,6 @@ class HeuristicProvider:
                 "match_reason": match_reason,
             }
         )
-
-
-async def _translate_text(text: str, provider: LlmProvider) -> str:
-    if not text.strip():
-        return text
-    # Enforce input size to avoid malformed LLM output on truncation
-    max_chars = settings.max_prompt_chars
-    if len(resume_text) > max_chars or len(jd_text) > max_chars:
-        raise ValueError("input_too_long")
-
-    prompt = (
-        "Translate the following text to English. Preserve technical terms and proper nouns. "
-        "Return ONLY the translated text.\n\n"
-        f"{text}"
-    )
-    try:
-        return await provider.generate(prompt)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("translation_failed", extra={"error": str(exc)})
-        return text
 
 
 def _extract_payload(prompt: str) -> tuple[str, str]:
@@ -323,65 +320,42 @@ def _extract_override(prompt: str) -> list[str] | None:
     return [line.strip() for line in raw.splitlines() if line.strip()]
 
 
-def _extract_tokens(text: str) -> list[str]:
-    words = re.findall(r"[A-Za-z0-9\.\+\#-]{2,}", text.lower())
-    allow = {
-        "python","java","javascript","typescript","node","nodejs","react","nextjs","vue","angular",
-        "fastapi","django","flask","spring","dotnet","c#","c++","go","golang","rust","php","laravel",
-        "postgres","postgresql","mysql","sqlite","mongodb","redis","kafka","rabbitmq",
-        "docker","kubernetes","k8s","aws","gcp","azure","terraform","ansible",
-        "graphql","rest","grpc","sql","nosql","linux","git","ci","cd","devops",
-        "microservices","kubernetes","helm","nginx","apache","prometheus","grafana",
-        "elasticsearch","opensearch","s3","lambda","iam","oauth","jwt",
-    }
-    stop = {
-        "and",
-        "the",
-        "with",
-        "for",
-        "to",
-        "in",
-        "of",
-        "a",
-        "on",
-        "is",
-        "are",
-        "be",
-        "as",
-        "or",
-        "we",
-        "you",
-        "our",
-        "looking",
-        "seeking",
-        "hire",
-        "hiring",
-        "need",
-        "needs",
-        "require",
-        "required",
-        "requirements",
-        "role",
-        "position",
-        "candidate",
-        "candidates",
-        "responsibilities",
-        "responsibility",
-        "about",
-        "team",
-        "company",
-        "job",
-        "description",
-    }
-    tokens = []
-    for w in words:
-        if w in stop:
+def _extract_missing_from_prompt(prompt: str) -> list[str]:
+    match = re.search(r"MISSING_SKILLS:\s*(.*?)\s*(?:\n[A-Z_]+:|\Z)", prompt, re.S | re.I)
+    if not match:
+        return []
+    block = match.group(1).strip()
+    if not block:
+        return []
+    out: list[str] = []
+    for line in block.splitlines():
+        raw = line.strip().lstrip("-").strip()
+        if raw:
+            out.append(raw)
+    seen: set[str] = set()
+    dedup: list[str] = []
+    for s in out:
+        k = s.lower()
+        if k in seen:
             continue
-        if w in allow or any(ch in w for ch in ".+#") or any(ch.isdigit() for ch in w):
-            tokens.append(w)
-    if not tokens:
-        tokens = [w for w in words if w not in stop and len(w) >= 3]
-    return list(dict.fromkeys(tokens))
+        seen.add(k)
+        dedup.append(s)
+    return dedup
+
+
+def _extract_score_from_prompt(prompt: str) -> tuple[float, str]:
+    pct = 0.0
+    reason = "Deterministic overlap score."
+    pct_match = re.search(r"MATCH_PERCENT:\s*([0-9]+(?:\.[0-9]+)?)", prompt, re.I)
+    if pct_match:
+        try:
+            pct = float(pct_match.group(1))
+        except Exception:
+            pct = 0.0
+    reason_match = re.search(r"MATCH_REASON:\s*(.*)$", prompt, re.I | re.M)
+    if reason_match:
+        reason = reason_match.group(1).strip() or reason
+    return pct, reason
 
 
 def _to_json(payload: dict) -> str:
@@ -391,8 +365,9 @@ def _to_json(payload: dict) -> str:
 
 
 def _build_prompt(
-    resume_text: str,
-    jd_text: str,
+    missing_skills: list[str],
+    match_percent: float,
+    match_reason: str,
     jd_skills_override: list[str] | None = None,
 ) -> str:
     """
@@ -405,55 +380,40 @@ def _build_prompt(
         override_text = "\n\nHR_CONFIRMED_JD_SKILLS:\n" + "\n".join(jd_skills_override)
 
     prompt = (
-        "You are performing a precise Resumeâ€“Job Description gap analysis.\n\n"
-
-        "Return ONLY valid JSON with this exact schema:\n"
+        "Return ONLY valid JSON for resume-vs-jd gap analysis.\n"
+        "Do not include prose outside JSON.\n\n"
+        "Schema:\n"
         "{"
-        "\"missing_skills\": [\"string\"], "
-        "\"action_steps\": [{\"title\":\"\",\"why\":\"\",\"deliverable\":\"\"}, ... exactly 3], "
-        "\"interview_questions\": [{\"question\":\"\",\"focus_gap\":\"\",\"what_good_looks_like\":\"\"}, ... exactly 3], "
-        "\"roadmap_markdown\": \"string\", "
+        "\"missing_skills\": [\"...\"], "
+        "\"action_steps\": [{\"title\":\"...\",\"why\":\"...\",\"deliverable\":\"...\"}], "
+        "\"interview_questions\": [{\"question\":\"...\",\"focus_gap\":\"...\",\"what_good_looks_like\":\"...\"}], "
+        "\"roadmap_markdown\":\"...\", "
         "\"match_percent\": 0, "
-        "\"match_reason\": \"string\""
+        "\"match_reason\":\"...\""
         "}\n\n"
-
-        "Core rules:\n"
-        "- missing_skills = skills in JD but not in Resume.\n"
-        "- match_percent = percentage overlap of JD skills found in Resume (0â€“100).\n"
-        "- match_reason = 1 concise sentence explaining the calculation basis.\n"
-        "- action_steps and interview_questions MUST contain exactly 3 items.\n"
-        "- Do NOT include explanations outside JSON.\n\n"
-        "- Concrete Steps in roadmap_markdown MUST mirror action_steps (same titles, whys, deliverables).\n\n"
-
-        "roadmap_markdown MUST be valid GitHub-Flavored Markdown with EXACT structure:\n"
+        "Rules:\n"
+        "1. missing_skills must exactly mirror provided MISSING_SKILLS list (same items, no additions).\n"
+        "2. Keep special characters exactly (examples: C#, C++, Node.js, English & French).\n"
+        "3. action_steps and interview_questions must each contain exactly 3 items.\n"
+        "4. Every action_step and interview question must target missing_skills.\n"
+        "5. roadmap_markdown must include headings in this exact order:\n"
         "## Gap Summary\n"
-        "- Write 2â€“3 concise sentences describing readiness gap.\n\n"
-
         "## Priority Skills to Learn\n"
-        "- Provide exactly 3 bullet skill names.\n\n"
-
         "## Concrete Steps\n"
-        "### Step 1 â€” Clear Action Title\n"
-        "**Why:** One concise sentence.\n"
-        "**Deliverable:** One measurable artifact.\n"
-        "(Repeat for Step 2 and Step 3.)\n\n"
-
         "## Expected Outcomes / Readiness\n"
-        "- Provide 2-3 observable readiness bullets.\n\n"
-
         "## Suggested Learning Order\n"
-        "1. Same three priority skills in correct order.\n\n"
-
-        "Hard constraints:\n"
-        "- No HTML.\n"
-        "- No extra sections.\n"
-        "- Deterministic heading order required.\n"
-        "- Output MUST be valid JSON only.\n\n"
-
-        f"RESUME_TEXT:\n{resume_text}\n\n"
-        f"JD_TEXT:\n{jd_text}{override_text}"
+        "6. Concrete Steps section must mirror action_steps content.\n\n"
+        "Input facts (deterministic source of truth):\n"
+        "MISSING_SKILLS:\n"
+        + ("\n".join(f"- {s}" for s in missing_skills) if missing_skills else "- none")
+        + "\n\n"
+        f"MATCH_PERCENT: {round(float(match_percent), 2)}\n"
+        f"MATCH_REASON: {match_reason}\n"
     )
 
+    max_chars = settings.max_prompt_chars
+    if max_chars > 0 and len(prompt) > max_chars:
+        return prompt[:max_chars]
     return prompt
 
 
@@ -479,31 +439,35 @@ async def process_gap_analysis(gap_analysis_id) -> None:
         provider = get_provider()
         resume_text = analysis.resume_text
         jd_text = analysis.jd_text
+        override = analysis.jd_skills_override if isinstance(analysis.jd_skills_override, list) else None
+        prompt = ""
         try:
             max_chars = settings.max_prompt_chars
-            if len(resume_text) + len(jd_text) > max_chars:
+            missing, match_percent, match_reason, _ = await match_skills(
+                resume_text=resume_text,
+                jd_text=jd_text,
+                jd_skills_override=override,
+            )
+            if len(jd_text) > max_chars:
                 fallback = HeuristicProvider()
                 await run_gap_analysis_ai(
                     session,
                     analysis.id,
                     fallback,
                     _build_prompt(
-                        resume_text[:max_chars],
-                        jd_text[:max_chars],
-                        analysis.jd_skills_override if isinstance(analysis.jd_skills_override, list) else None,
+                        missing,
+                        match_percent,
+                        match_reason,
+                        override,
                     ),
                     fallback_to="heuristic",
                 )
                 return
-            if settings.translate_enabled:
-                resume_text = await _translate_text(resume_text, provider)
-                jd_text = await _translate_text(jd_text, provider)
-                if not resume_text.strip() or not jd_text.strip():
-                    raise ValueError("Translation resulted in empty text")
             prompt = _build_prompt(
-                resume_text,
-                jd_text,
-                analysis.jd_skills_override if isinstance(analysis.jd_skills_override, list) else None,
+                missing,
+                match_percent,
+                match_reason,
+                override,
             )
             await run_gap_analysis_ai(session, analysis.id, provider, prompt, fallback_to="local_llm")
         except ValueError as exc:
@@ -511,31 +475,21 @@ async def process_gap_analysis(gap_analysis_id) -> None:
                 fallback = HeuristicProvider()
                 await run_gap_analysis_ai(session, analysis.id, fallback, prompt, fallback_to="heuristic")
                 return
-            if "Translation resulted in empty text" in str(exc):
-                analysis.status = GapAnalysisStatus.FAILED_VALIDATION
-                analysis.error_message = str(exc)[:1000]
-                await session.commit()
-                return
-            if "rate_limited" in str(exc):
-                logger.warning("llm_rate_limited_fallback", extra={"gap_analysis_id": str(gap_analysis_id)})
-            elif "local_timeout" in str(exc) or "local_llm_failed" in str(exc):
-                logger.warning("local_llm_timeout_fallback", extra={"gap_analysis_id": str(gap_analysis_id)})
-                fallback = HeuristicProvider()
-                await run_gap_analysis_ai(session, analysis.id, fallback, prompt, fallback_to="heuristic")
-                return
-            else:
-                logger.warning("llm_error_fallback", extra={"gap_analysis_id": str(gap_analysis_id), "error": str(exc)})
-            try:
-                local = LocalLLMProvider(
-                    base_url=settings.local_llm_base_url,
-                    model=settings.local_llm_model,
-                )
-                await run_gap_analysis_ai(session, analysis.id, local, prompt, fallback_to="heuristic")
-                return
-            except Exception:  # noqa: BLE001
-                fallback = HeuristicProvider()
-                await run_gap_analysis_ai(session, analysis.id, fallback, prompt, fallback_to="heuristic")
-                return
+            logger.warning("llm_error_fallback", extra={"gap_analysis_id": str(gap_analysis_id), "error": str(exc)})
+            # Primary -> local -> heuristic
+            if getattr(provider, "name", "") != "local_llm":
+                try:
+                    local = LocalLLMProvider(
+                        base_url=settings.local_llm_base_url,
+                        model=settings.local_llm_model,
+                    )
+                    await run_gap_analysis_ai(session, analysis.id, local, prompt, fallback_to="heuristic")
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+            fallback = HeuristicProvider()
+            await run_gap_analysis_ai(session, analysis.id, fallback, prompt, fallback_to="heuristic")
+            return
         except Exception as exc:  # noqa: BLE001
             logger.warning("llm_error_fallback", extra={"gap_analysis_id": str(gap_analysis_id), "error": str(exc)})
             try:
@@ -549,4 +503,3 @@ async def process_gap_analysis(gap_analysis_id) -> None:
                 fallback = HeuristicProvider()
                 await run_gap_analysis_ai(session, analysis.id, fallback, prompt, fallback_to="heuristic")
                 return
-logger = logging.getLogger("app.llm_service")

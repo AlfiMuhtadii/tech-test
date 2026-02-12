@@ -58,3 +58,10 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 app.include_router(api_router, prefix=settings.api_v1_str)
+
+
+@app.on_event("shutdown")
+async def _shutdown_cleanup():
+    rate_limiter = getattr(app.state, "rate_limiter", None)
+    if rate_limiter is not None:
+        await rate_limiter.close()

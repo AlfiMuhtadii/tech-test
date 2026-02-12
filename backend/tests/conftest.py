@@ -1,4 +1,5 @@
 import sys
+import uuid
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -32,11 +33,13 @@ def _compile_uuid_sqlite(type_, compiler, **kw):  # noqa: ANN001
 
 @pytest_asyncio.fixture(scope="session")
 async def engine():
+    db_name = f"memdb_{uuid.uuid4().hex}"
     engine = create_async_engine(
-        "sqlite+aiosqlite:///file:memdb1?mode=memory&cache=shared",
+        f"sqlite+aiosqlite:///file:{db_name}?mode=memory&cache=shared",
         connect_args={"uri": True},
     )
     async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
     yield engine
     await engine.dispose()
@@ -69,3 +72,4 @@ async def client(db_session: AsyncSession):
 def _test_settings(monkeypatch):
     monkeypatch.setattr(config_module.settings, "use_esco", False)
     monkeypatch.setattr(config_module.settings, "embedding_provider", "none")
+    monkeypatch.setattr(config_module.settings, "taxonomy_provider", "canonical")

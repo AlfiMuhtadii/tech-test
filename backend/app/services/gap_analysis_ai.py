@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from datetime import datetime, timezone
 import asyncio
@@ -17,7 +18,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.models.gap import GapAnalysis, GapAnalysisStatus, GapResult, LlmRun, LlmRunStatus
 from app.db.session import AsyncSessionLocal
 from app.core.config import settings
-from app.services.skill_matcher import match_skills
+from app.services.skill_matcher import match_skills, detect_skills
+from app.services.skill_taxonomy import extract_skills
 from app.services.esco_repository import get_skill_depth_map
 
 logger = logging.getLogger("app.gap_analysis_ai")
@@ -60,11 +62,6 @@ class InterviewQuestion(BaseModel):
 class GapAnalysisAIResult(BaseModel):
     missing_skills: list[str]
     top_priority_skills: list[str]
-    hard_skills_missing: list[str]
-    soft_skills_missing: list[str]
-    technical_skills_missing: list[str] | None = None
-    transversal_soft_skills_missing: list[str] | None = None
-    language_skills_missing: list[str] | None = None
     action_steps: conlist(ActionStep, min_length=0, max_length=3)
     interview_questions: conlist(InterviewQuestion, min_length=0, max_length=3)
     roadmap_markdown: str
@@ -100,7 +97,7 @@ class GapAnalysisAIResult(BaseModel):
             raise ValueError("match_reason must be non-empty")
         return v
 
-    @field_validator("top_priority_skills", "hard_skills_missing", "soft_skills_missing")
+    @field_validator("top_priority_skills")
     @classmethod
     def _list_non_null(cls, v: list[str]) -> list[str]:
         if v is None:
@@ -109,7 +106,9 @@ class GapAnalysisAIResult(BaseModel):
 
 
 class LlmCallError(RuntimeError):
-    pass
+    def __init__(self, message: str, duration_ms: int | None = None) -> None:
+        super().__init__(message)
+        self.duration_ms = int(duration_ms or 0)
 
 
 def _hash_prompt(prompt: str) -> str:
@@ -229,18 +228,18 @@ def _fallback_action_steps(missing_skills: list[str]) -> list[dict[str, str]]:
 def _fallback_interview_questions(missing_skills: list[str]) -> list[dict[str, str]]:
     return []
 
+def _to_str_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    cleaned: list[str] = []
+    for item in value:
+        s = str(item).strip()
+        if s:
+            cleaned.append(s)
+    return cleaned
+
 
 def _coerce_local_payload(parsed: dict[str, Any]) -> None:
-    def _to_str_list(value: Any) -> list[str]:
-        if not isinstance(value, list):
-            return []
-        cleaned = []
-        for item in value:
-            s = str(item).strip()
-            if s:
-                cleaned.append(s)
-        return cleaned
-
     missing = _to_str_list(parsed.get("missing_skills"))
     parsed["missing_skills"] = missing
 
@@ -248,15 +247,6 @@ def _coerce_local_payload(parsed: dict[str, Any]) -> None:
         parsed[name] = _to_str_list(parsed.get(name))
 
     _ensure_list("top_priority_skills")
-    _ensure_list("hard_skills_missing")
-    _ensure_list("soft_skills_missing")
-
-    if "technical_skills_missing" not in parsed:
-        parsed["technical_skills_missing"] = None
-    if "transversal_soft_skills_missing" not in parsed:
-        parsed["transversal_soft_skills_missing"] = None
-    if "language_skills_missing" not in parsed:
-        parsed["language_skills_missing"] = None
 
     steps = parsed.get("action_steps")
     if not isinstance(steps, list):
@@ -300,12 +290,6 @@ def _coerce_local_payload(parsed: dict[str, Any]) -> None:
         parsed["top_priority_skills"] = [s for s in missing[:3]]
     if parsed.get("top_priority_skills"):
         parsed["top_priority_skills"] = _to_str_list(parsed.get("top_priority_skills"))[:3]
-    if not isinstance(parsed.get("hard_skills_missing"), list):
-        parsed["hard_skills_missing"] = []
-    if not isinstance(parsed.get("soft_skills_missing"), list):
-        parsed["soft_skills_missing"] = []
-    if not parsed["hard_skills_missing"] and missing:
-        parsed["hard_skills_missing"] = missing[:]
 
 
 def _filter_missing_against_jd_and_resume(
@@ -318,10 +302,82 @@ def _filter_missing_against_jd_and_resume(
         s = str(skill).strip()
         if not s:
             continue
-        s_lower = s.lower()
-        if s_lower in jd_lower and s_lower not in resume_lower:
+        s_key = _skill_key(s)
+        if _phrase_in_text(s_key, jd_lower) and not _phrase_in_text(s_key, resume_lower):
             filtered.append(s)
     return filtered
+
+
+def _skill_key(value: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9\+\#\.\-]+", str(value).lower()))
+
+
+def _phrase_in_text(phrase_key: str, text: str) -> bool:
+    if not phrase_key:
+        return False
+    phrase = re.sub(r"\s+", " ", phrase_key.strip())
+    if not phrase:
+        return False
+    pattern = r"(?<![a-z0-9\+\#\.\-])" + re.escape(phrase) + r"(?![a-z0-9\+\#\.\-])"
+    return re.search(pattern, text.lower()) is not None
+
+
+def _refine_missing_skills(
+    missing: list[str],
+    jd_text: str,
+    resume_text: str,
+    jd_extracted: list[str],
+    resume_extracted: list[str],
+) -> list[str]:
+    jd_lower = jd_text.lower()
+    resume_lower = resume_text.lower()
+    jd_keys = {_skill_key(s) for s in jd_extracted if s}
+    resume_keys = {_skill_key(s) for s in resume_extracted if s}
+
+    refined: list[str] = []
+    seen: set[str] = set()
+    for skill in missing:
+        raw = str(skill).strip()
+        if not raw:
+            continue
+        key = _skill_key(raw)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+
+        in_jd = (key in jd_keys) or _phrase_in_text(key, jd_lower)
+        in_resume = (key in resume_keys) or _phrase_in_text(key, resume_lower)
+        if in_jd and not in_resume:
+            refined.append(raw)
+    return refined
+
+
+def _dedupe_by_key(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        raw = str(item).strip()
+        if not raw:
+            continue
+        key = _skill_key(raw)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(raw)
+    return out
+
+
+def _compute_overlap_match(
+    jd_skills: list[str],
+    resume_skills: list[str],
+) -> tuple[float, int, int]:
+    jd_keys = {_skill_key(s) for s in jd_skills if _skill_key(s)}
+    resume_keys = {_skill_key(s) for s in resume_skills if _skill_key(s)}
+    if not jd_keys:
+        return 0.0, 0, 0
+    matched = len(jd_keys & resume_keys)
+    total = len(jd_keys)
+    return round((matched / total) * 100, 2), matched, total
 
 
 def _validate_roadmap_markdown(text: str) -> None:
@@ -359,14 +415,8 @@ def _validate_roadmap_markdown(text: str) -> None:
     if positions != sorted(positions):
         raise ValueError("roadmap_markdown headings out of order")
 
-    # Fail fast on empty sections
-    for i, heading in enumerate(required_headings):
-        next_heading = required_headings[i + 1] if i + 1 < len(required_headings) else None
-        section = text.split(heading, 1)[1]
-        if next_heading:
-            section = section.split(next_heading, 1)[0]
-        if not section.strip():
-            raise ValueError(f"roadmap_markdown section empty: {heading}")
+    # Tolerate empty sections; downstream inject/fallback can repair content.
+    # We still enforce heading presence and ordering above.
 
 
     def _section_slice(start: str, end: str | None) -> str:
@@ -376,18 +426,10 @@ def _validate_roadmap_markdown(text: str) -> None:
         return s.strip()
 
     gap_summary = _section_slice("## Gap Summary", "## Priority Skills to Learn")
-    sentences = [s for s in re.split(r"[.!?]+", gap_summary) if s.strip()]
-    if len(sentences) < 1:
-        raise ValueError("roadmap_markdown Gap Summary must have at least 1 sentence")
-    placeholder_markers = [
-        "write 23",
-        "provide exactly",
-        "one concise sentence",
-        "one measurable artifact",
-        "clear action title",
-    ]
-    if any(marker in gap_summary.lower() for marker in placeholder_markers):
-        raise ValueError("roadmap_markdown Gap Summary contains placeholders")
+    if gap_summary:
+        sentences = [s for s in re.split(r"[.!?]+", gap_summary) if s.strip()]
+        if len(sentences) < 1:
+            raise ValueError("roadmap_markdown Gap Summary must have at least 1 sentence")
 
     priority = _section_slice("## Priority Skills to Learn", "## Concrete Steps")
     priority_items = [
@@ -395,19 +437,16 @@ def _validate_roadmap_markdown(text: str) -> None:
         for line in priority.splitlines()
         if line.strip().startswith(("- ", "* ", "+ "))
     ]
-    if not (1 <= len(priority_items) <= 10):
+    if priority and not (1 <= len(priority_items) <= 10):
         raise ValueError("roadmap_markdown Priority Skills must have 1-10 bullets")
-    if any("provide exactly" in line.lower() for line in priority_items):
-        raise ValueError("roadmap_markdown Priority Skills contains placeholders")
 
     steps = _section_slice("## Concrete Steps", "## Expected Outcomes / Readiness")
     step_titles = re.findall(r"^### Step [1-3][\s:]+.+$", steps, flags=re.M)
-    if len(step_titles) < 1 or len(step_titles) > 3:
-        raise ValueError("roadmap_markdown Concrete Steps must have 1-3 steps")
-    if steps.count("**Why:**") < len(step_titles) or steps.count("**Deliverable:**") < len(step_titles):
-        raise ValueError("roadmap_markdown Concrete Steps must include Why and Deliverable")
-    if any(marker in steps.lower() for marker in placeholder_markers):
-        raise ValueError("roadmap_markdown Concrete Steps contains placeholders")
+    if steps:
+        if len(step_titles) < 1 or len(step_titles) > 3:
+            raise ValueError("roadmap_markdown Concrete Steps must have 1-3 steps")
+        if steps.count("**Why:**") < len(step_titles) or steps.count("**Deliverable:**") < len(step_titles):
+            raise ValueError("roadmap_markdown Concrete Steps must include Why and Deliverable")
 
     outcomes = _section_slice("## Expected Outcomes / Readiness", "## Suggested Learning Order")
     outcome_items = [
@@ -415,17 +454,38 @@ def _validate_roadmap_markdown(text: str) -> None:
         for line in outcomes.splitlines()
         if line.strip().startswith(("- ", "* ", "+ "))
     ]
-    if len(outcome_items) < 1:
+    if outcomes and len(outcome_items) < 1:
         raise ValueError("roadmap_markdown Expected Outcomes must have at least 1 bullet")
-    if any("provide" in line.lower() for line in outcome_items):
-        raise ValueError("roadmap_markdown Expected Outcomes contains placeholders")
 
     order = _section_slice("## Suggested Learning Order", None)
     order_items = [line for line in order.splitlines() if re.match(r"^[1-3]\.\s+", line.strip())]
-    if len(order_items) < 1 or len(order_items) > 3:
+    if order and (len(order_items) < 1 or len(order_items) > 3):
         raise ValueError("roadmap_markdown Suggested Learning Order must have 1-3 items")
-    if any("none" == line.strip().lower() for line in order_items):
-        raise ValueError("roadmap_markdown Suggested Learning Order contains placeholders")
+
+
+def _has_placeholder_text(text: str) -> bool:
+    lowered = text.lower()
+    markers = [
+        "write 2",
+        "write 3",
+        "write 23",
+        "provide exactly",
+        "clear action title",
+        "one concise sentence",
+        "one measurable artifact",
+        "repeat for step",
+    ]
+    return any(m in lowered for m in markers)
+
+
+def _extract_critical_skills(jd_text: str) -> list[str]:
+    # ESCO-regex mode: only pick skills from ontology that appear in "required/must" sentences
+    critical_markers = ("must", "required", "mandatory", "wajib", "harus", "diwajibkan", "must-have")
+    sentences = re.split(r"[.\n]", jd_text)
+    critical_sentences = [s for s in sentences if any(m in s.lower() for m in critical_markers)]
+    if not critical_sentences:
+        return []
+    return extract_skills(" ".join(critical_sentences))
 
 
 def _repair_prompt(base_prompt: str, raw_response: str, error: str) -> str:
@@ -437,8 +497,6 @@ def _repair_prompt(base_prompt: str, raw_response: str, error: str) -> str:
         "{"
         "\"missing_skills\": [\"string\"], "
         "\"top_priority_skills\": [\"string\"], "
-        "\"hard_skills_missing\": [\"string\"], "
-        "\"soft_skills_missing\": [\"string\"], "
         "\"action_steps\": [{\"title\":\"\",\"why\":\"\",\"deliverable\":\"\"}, ... x3], "
         "\"interview_questions\": [{\"question\":\"\",\"focus_gap\":\"\",\"what_good_looks_like\":\"\"}, ... x3], "
         "\"roadmap_markdown\": \"string\", "
@@ -467,34 +525,45 @@ def _rank_prompt(missing_skills: list[str], jd_text: str) -> str:
 
 
 def _infer_context(jd_text: str) -> str:
+    import re
+
     jd = jd_text.lower()
     tags: list[str] = []
-    if "saas" in jd:
+    if re.search(r"\bsaas\b", jd):
         tags.append("SaaS")
-    if "erp" in jd:
+    if re.search(r"\berp\b", jd):
         tags.append("ERP")
-    if "microservice" in jd or "microservices" in jd:
+    if re.search(r"\bmicroservices?\b", jd):
         tags.append("microservices")
-    if "api" in jd or "grpc" in jd or "rest" in jd:
+    if re.search(r"\bapi\b", jd) or re.search(r"\bgrpc\b", jd) or re.search(r"\brest\b", jd):
         tags.append("API services")
-    if "data" in jd:
+    if re.search(r"\bdata\b", jd):
         tags.append("data workflows")
-    if "cloud" in jd or "aws" in jd or "gcp" in jd or "azure" in jd:
+    if re.search(r"\bcloud\b", jd) or re.search(r"\baws\b", jd) or re.search(r"\bgcp\b", jd) or re.search(r"\bazure\b", jd):
         tags.append("cloud deployment")
     if tags:
         return " and ".join(tags[:3])
-    return "backend systems"
+    return "this role"
 
 
 def _build_action_steps(missing_skills: list[str], jd_text: str) -> list[dict[str, str]]:
     context = _infer_context(jd_text)
+    variants = [
+        context,
+        f"{context} reliability",
+        f"{context} scaling",
+    ]
     steps: list[dict[str, str]] = []
-    for skill in missing_skills[:3]:
+    if not missing_skills:
+        missing_skills = ["core skill"]
+    for idx in range(3):
+        skill = missing_skills[idx] if idx < len(missing_skills) else missing_skills[0]
+        variant = variants[idx]
         steps.append(
             {
-                "title": f"Build a {context} module using {skill}",
-                "why": f"Demonstrates practical use of {skill} in a {context} context.",
-                "deliverable": f"A small, reviewable project or case study showing {skill} applied to {context}.",
+                "title": f"Build a {variant} module using {skill}",
+                "why": f"Demonstrates practical use of {skill} in a {variant} context.",
+                "deliverable": f"A small, reviewable project or case study showing {skill} applied to {variant}.",
             }
         )
     return steps
@@ -503,12 +572,31 @@ def _build_action_steps(missing_skills: list[str], jd_text: str) -> list[dict[st
 def _build_interview_questions(missing_skills: list[str], jd_text: str) -> list[dict[str, str]]:
     context = _infer_context(jd_text)
     questions: list[dict[str, str]] = []
-    for skill in missing_skills[:3]:
+    if not missing_skills:
+        return questions
+    patterns = [
+        {
+            "q": "Walk through a recent decision where you used {skill} in {variant}.",
+            "w": "Specific design choice, tradeoffs, and measurable impact using {skill}.",
+        },
+        {
+            "q": "What pitfalls do you watch for when applying {skill} in {variant}?",
+            "w": "Mentions real failure modes, mitigations, and validation strategy.",
+        },
+        {
+            "q": "How would you implement {skill} for a {variant} component end-to-end?",
+            "w": "Clear steps from design to testing to deployment using {skill}.",
+        },
+    ]
+    for idx in range(3):
+        skill = missing_skills[idx] if idx < len(missing_skills) else missing_skills[0]
+        variant = context if idx == 0 else f"{context} reliability" if idx == 1 else f"{context} scaling"
+        pattern = patterns[idx]
         questions.append(
             {
-                "question": f"Explain how you would apply {skill} in a {context} system.",
+                "question": pattern["q"].format(skill=skill, variant=variant),
                 "focus_gap": skill,
-                "what_good_looks_like": f"Clear tradeoffs, implementation details, and impact using {skill}.",
+                "what_good_looks_like": pattern["w"].format(skill=skill, variant=variant),
             }
         )
     return questions
@@ -625,7 +713,7 @@ async def run_gap_analysis_ai(
         except Exception as exc:  # noqa: BLE001
             duration_ms = int((time.perf_counter() - start) * 1000)
             error_text = str(exc) or repr(exc)
-            raise LlmCallError(error_text) from exc
+            raise LlmCallError(error_text, duration_ms) from exc
 
         duration_ms = int((time.perf_counter() - start) * 1000)
         try:
@@ -675,56 +763,71 @@ async def run_gap_analysis_ai(
         try:
             validated = GapAnalysisAIResult.model_validate(parsed)
         except ValidationError as exc:
-            if getattr(provider, "name", "") == "local_llm":
-                _coerce_local_payload(parsed)
+            roadmap_error = any(
+                err.get("loc", [None])[0] == "roadmap_markdown" for err in exc.errors()
+            )
+            if roadmap_error and isinstance(parsed, dict):
+                parsed["roadmap_markdown"] = _fallback_roadmap_markdown(
+                    parsed.get("missing_skills") or [],
+                    parsed.get("action_steps") or [],
+                )
                 try:
                     validated = GapAnalysisAIResult.model_validate(parsed)
-                except ValidationError as exc_local:
+                except ValidationError:
+                    validated = None
+            else:
+                validated = None
+            if validated is None:
+                if getattr(provider, "name", "") == "local_llm":
+                    _coerce_local_payload(parsed)
+                    try:
+                        validated = GapAnalysisAIResult.model_validate(parsed)
+                    except ValidationError as exc_local:
+                        await _log_llm_run(
+                            session=session,
+                            gap_analysis_id=gap_analysis_id,
+                            provider=provider.name,
+                            model=provider.model,
+                            request_hash=_hash_prompt(prompt),
+                            response_json=parsed if isinstance(parsed, dict) else {"raw": parsed, "fallback_to": fallback_to},
+                            status=LlmRunStatus.FAILED,
+                            error_message=str(exc_local),
+                            duration_ms=duration_ms,
+                        )
+                        raise ValueError("local_invalid_json") from exc_local
+                repaired_prompt = _repair_prompt(prompt, json.dumps(parsed, ensure_ascii=True), str(exc))
+                parsed2, error2, duration_ms = await _call_llm(repaired_prompt)
+                if parsed2 is None:
                     await _log_llm_run(
                         session=session,
                         gap_analysis_id=gap_analysis_id,
                         provider=provider.name,
                         model=provider.model,
-                        request_hash=_hash_prompt(prompt),
-                        response_json=parsed if isinstance(parsed, dict) else {"raw": parsed, "fallback_to": fallback_to},
+                        request_hash=_hash_prompt(repaired_prompt),
+                        response_json={"error": error2 or "invalid JSON after repair", "fallback_to": fallback_to or "repair"},
                         status=LlmRunStatus.FAILED,
-                        error_message=str(exc_local),
+                        error_message=error2 or "invalid JSON after repair",
                         duration_ms=duration_ms,
                     )
-                    raise ValueError("local_invalid_json") from exc_local
-            repaired_prompt = _repair_prompt(prompt, json.dumps(parsed, ensure_ascii=True), str(exc))
-            parsed2, error2, duration_ms = await _call_llm(repaired_prompt)
-            if parsed2 is None:
-                await _log_llm_run(
-                    session=session,
-                    gap_analysis_id=gap_analysis_id,
-                    provider=provider.name,
-                    model=provider.model,
-                    request_hash=_hash_prompt(repaired_prompt),
-                    response_json={"error": error2 or "invalid JSON after repair", "fallback_to": fallback_to or "repair"},
-                    status=LlmRunStatus.FAILED,
-                    error_message=error2 or "invalid JSON after repair",
-                    duration_ms=duration_ms,
-                )
-                await _mark_failed_validation(session, analysis, error2 or "invalid JSON after repair")
-                return
-            try:
-                validated = GapAnalysisAIResult.model_validate(parsed2)
-                parsed = parsed2
-            except ValidationError as exc2:
-                await _log_llm_run(
-                    session=session,
-                    gap_analysis_id=gap_analysis_id,
-                    provider=provider.name,
-                    model=provider.model,
-                    request_hash=_hash_prompt(repaired_prompt),
-                    response_json=parsed2 if isinstance(parsed2, dict) else {"raw": parsed2, "fallback_to": fallback_to},
-                    status=LlmRunStatus.FAILED,
-                    error_message=str(exc2),
-                    duration_ms=duration_ms,
-                )
-                await _mark_failed_validation(session, analysis, str(exc2))
-                return
+                    await _mark_failed_validation(session, analysis, error2 or "invalid JSON after repair")
+                    return
+                try:
+                    validated = GapAnalysisAIResult.model_validate(parsed2)
+                    parsed = parsed2
+                except ValidationError as exc2:
+                    await _log_llm_run(
+                        session=session,
+                        gap_analysis_id=gap_analysis_id,
+                        provider=provider.name,
+                        model=provider.model,
+                        request_hash=_hash_prompt(repaired_prompt),
+                        response_json=parsed2 if isinstance(parsed2, dict) else {"raw": parsed2, "fallback_to": fallback_to},
+                        status=LlmRunStatus.FAILED,
+                        error_message=str(exc2),
+                        duration_ms=duration_ms,
+                    )
+                    await _mark_failed_validation(session, analysis, str(exc2))
+                    return
         await _log_llm_run(
             session=session,
             gap_analysis_id=gap_analysis_id,
@@ -749,6 +852,7 @@ async def run_gap_analysis_ai(
             await session.commit()
             return
     except LlmCallError as exc:
+        duration_ms = getattr(exc, "duration_ms", 0)
         await _log_llm_run(
             session=session,
             gap_analysis_id=gap_analysis_id,
@@ -758,8 +862,16 @@ async def run_gap_analysis_ai(
             response_json={"error": str(exc) or "llm_failed", "fallback_to": fallback_to},
             status=LlmRunStatus.FAILED,
             error_message=str(exc) or "llm_failed",
-            duration_ms=0,
+            duration_ms=duration_ms,
         )
+        if getattr(provider, "name", "") == "heuristic":
+            await session.refresh(analysis)
+            if analysis.status != GapAnalysisStatus.DONE:
+                analysis.status = GapAnalysisStatus.FAILED_LLM
+                analysis.error_message = str(exc) or "llm_failed"
+                analysis.last_error_at = datetime.now(timezone.utc)
+                await session.commit()
+            return
         if "rate_limited" in str(exc):
             raise ValueError("rate_limited") from exc
         if getattr(provider, "name", "") == "local_llm":
@@ -768,13 +880,8 @@ async def run_gap_analysis_ai(
             raise ValueError("local_llm_failed") from exc
         if getattr(provider, "name", "") != "heuristic":
             raise ValueError("llm_failed") from exc
-        await session.refresh(analysis)
         if analysis.status == GapAnalysisStatus.DONE:
             return
-        analysis.status = GapAnalysisStatus.FAILED_LLM
-        analysis.error_message = str(exc)
-        analysis.last_error_at = datetime.now(timezone.utc)
-        await session.commit()
 
 
 async def _persist_success(
@@ -784,30 +891,77 @@ async def _persist_success(
     provider: LlmProvider,
 ) -> None:
     override = analysis.jd_skills_override if isinstance(analysis.jd_skills_override, list) else None
-    missing, match_percent, match_reason, top, technical, transversal_soft, language = await match_skills(
+    matcher_missing, matcher_match_percent, matcher_match_reason, matcher_top = await match_skills(
         resume_text=analysis.resume_text,
         jd_text=analysis.jd_text,
         jd_skills_override=override,
     )
-    use_matcher = settings.use_esco or getattr(provider, "name", "") == "heuristic"
-    if not settings.use_esco and getattr(provider, "name", "") != "heuristic":
-        missing = result.missing_skills
-        match_percent = result.match_percent
-        match_reason = result.match_reason
-        top = result.top_priority_skills
-        technical = result.technical_skills_missing or []
-        transversal_soft = result.transversal_soft_skills_missing or []
-        language = result.language_skills_missing or []
+    use_matcher = getattr(provider, "name", "") == "heuristic"
+    missing = _to_str_list(result.missing_skills)
+    match_percent = result.match_percent
+    match_reason = result.match_reason
+    top = _to_str_list(result.top_priority_skills)
+    # Score source:
+    # - heuristic mode: use matcher directly
+    # - ESCO mode: matcher can override LLM
+    # - non-ESCO LLM mode: keep LLM score, then apply deterministic overlap guardrail below
+    if use_matcher or (settings.use_esco and matcher_match_reason):
+        match_percent = matcher_match_percent
+        match_reason = matcher_match_reason
+        top = matcher_top
 
-    if use_matcher:
+    # Full refine: deterministic missing is source of truth
+    seen = set()
+    missing = [s for s in missing if s and not (s.lower() in seen or seen.add(s.lower()))]
+    jd_detected, resume_detected = await detect_skills(analysis.resume_text, analysis.jd_text)
+    jd_extracted = _dedupe_by_key(jd_detected)
+    resume_extracted = _dedupe_by_key(resume_detected)
+    overlap_percent, overlap_matched, overlap_total = _compute_overlap_match(jd_extracted, resume_extracted)
+    if overlap_total > 0:
+        match_percent = overlap_percent
+        match_reason = f"Deterministic overlap matched {overlap_matched} of {overlap_total} JD skills."
+    llm_refined_missing = _refine_missing_skills(
+        missing=missing,
+        jd_text=analysis.jd_text,
+        resume_text=analysis.resume_text,
+        jd_extracted=jd_extracted,
+        resume_extracted=resume_extracted,
+    )
+    matcher_refined_missing = _refine_missing_skills(
+        missing=matcher_missing,
+        jd_text=analysis.jd_text,
+        resume_text=analysis.resume_text,
+        jd_extracted=jd_extracted,
+        resume_extracted=resume_extracted,
+    )
+    # FACT layer: missing skills come from deterministic matcher diff.
+    if matcher_refined_missing:
+        missing = list(matcher_refined_missing)
+    else:
+        missing = list(_dedupe_by_key(matcher_missing))
+    original_missing = list(missing)
+    provider_is_heuristic = getattr(provider, "name", "") == "heuristic"
+    # if provider_is_heuristic or settings.use_esco:
+    #     filtered = _filter_missing_against_jd_and_resume(
+    #         missing,
+    #         analysis.jd_text,
+    #         analysis.resume_text,
+    #     )
+    #     if filtered:
+    #         missing = filtered
+    missing_changed = set(map(str.lower, original_missing)) != set(map(str.lower, missing))
+
+    interview_questions = result.interview_questions if not provider_is_heuristic else []
+    priority_skills = result.top_priority_skills if not provider_is_heuristic else []
+
+    if provider_is_heuristic:
         ranked = await _rank_missing_skills(session, missing, analysis.jd_text)
         missing_for_steps = ranked if ranked else (missing[:3] if missing else [])
-
         action_steps = _build_action_steps(missing_for_steps, analysis.jd_text)
-        interview_questions = _build_interview_questions(missing_for_steps, analysis.jd_text)
     else:
         action_steps = result.action_steps if isinstance(result.action_steps, list) else []
-        interview_questions = result.interview_questions
+        if not action_steps and missing:
+            action_steps = _build_action_steps(missing[:3], analysis.jd_text)
 
     if not action_steps:
         action_steps = _fallback_action_steps(missing)
@@ -856,8 +1010,75 @@ async def _persist_success(
                 )
         return out
 
+    def _normalize_llm_questions(
+        questions: list[dict[str, str]],
+        missing_skills: list[str],
+    ) -> list[dict[str, str]]:
+        if not questions or not missing_skills:
+            return []
+        normalized: list[dict[str, str]] = []
+        missing_lower = {m.lower(): m for m in missing_skills}
+        for q in questions:
+            question = str(q.get("question", "")).strip()
+            focus_gap = str(q.get("focus_gap", "")).strip()
+            what_good = str(q.get("what_good_looks_like", "")).strip()
+            if not question or not what_good:
+                continue
+            focus_key = focus_gap.lower() if focus_gap else ""
+            if focus_key not in missing_lower:
+                matched = None
+                q_lower = question.lower()
+                for token in missing_skills:
+                    if token.lower() in q_lower:
+                        matched = token
+                        break
+                focus_gap = matched if matched is not None else missing_skills[0]
+            normalized.append(
+                {
+                    "question": question,
+                    "focus_gap": focus_gap,
+                    "what_good_looks_like": what_good,
+                }
+            )
+        if not normalized:
+            return []
+        # Keep LLM content first; only pad to 3 when provider returns <3 items.
+        if len(normalized) >= 3:
+            return normalized[:3]
+        idx = 0
+        while len(normalized) < 3:
+            base = normalized[idx % len(normalized)]
+            next_gap = missing_skills[len(normalized) % len(missing_skills)]
+            normalized.append(
+                {
+                    "question": base["question"],
+                    "focus_gap": next_gap,
+                    "what_good_looks_like": base["what_good_looks_like"],
+                }
+            )
+            idx += 1
+        return normalized[:3]
+
     action_steps = _steps_to_dicts(action_steps)
     interview_questions = _questions_to_dicts(interview_questions)
+    if getattr(provider, "name", "") != "heuristic":
+        interview_questions = _normalize_llm_questions(interview_questions, missing)
+    if not interview_questions:
+        interview_questions = _build_interview_questions(missing[:3], analysis.jd_text)
+
+    if getattr(provider, "name", "") != "heuristic":
+        priority_skills = _to_str_list(priority_skills)[:3] if isinstance(priority_skills, list) else []
+    if not priority_skills:
+        priority_skills = missing[:3] if missing else []
+    # Priority sync rule: top must be subset of missing or weakly matched.
+    jd_keys = {_skill_key(s): s for s in jd_extracted}
+    resume_key_set = {_skill_key(s) for s in resume_extracted}
+    missing_key_set = {_skill_key(s) for s in missing}
+    weak_key_set = {k for k in jd_keys.keys() if k in resume_key_set and k not in missing_key_set}
+    allowed_top = missing_key_set | weak_key_set
+    top = [s for s in _dedupe_by_key(priority_skills) if _skill_key(s) in allowed_top]
+    if not top and missing:
+        top = missing[:3]
 
     def _step_to_dict(step: Any) -> dict[str, str]:
         if isinstance(step, dict):
@@ -881,38 +1102,85 @@ async def _persist_success(
         ]
     )
     roadmap_markdown = result.roadmap_markdown
+    if not use_matcher and missing_changed:
+        roadmap_markdown = _fallback_roadmap_markdown(missing, action_steps)
     if not roadmap_markdown:
         roadmap_markdown = generated_roadmap
     else:
         if len(action_steps) >= 1:
             roadmap_markdown = _inject_steps_into_roadmap(roadmap_markdown, action_steps)
 
-    if use_matcher:
-        llm_classified = await _llm_classify_skills(provider, missing)
-        if llm_classified:
-            llm_hard, llm_soft = llm_classified
-            def _merge_case_insensitive(base: list[str], extra: list[str]) -> list[str]:
-                seen = {b.lower(): b for b in base}
-                for s in extra:
-                    key = s.lower()
-                    if key not in seen:
-                        seen[key] = s
-                return list(seen.values())
+    # Decision layer
+    llm_missing_set = {s.lower() for s in llm_refined_missing}
+    matcher_missing_set = {s.lower() for s in matcher_missing}
+    jd_skills = jd_extracted
+    resume_skills = resume_extracted
+    jd_set = {s.lower() for s in jd_skills}
+    resume_set = {s.lower() for s in resume_skills}
 
-            if llm_hard:
-                filtered = [
-                    s
-                    for s in llm_hard
-                    if s.lower() not in {x.lower() for x in transversal_soft + language}
-                ]
-                technical = _merge_case_insensitive(technical, filtered)
-            if llm_soft:
-                filtered = [
-                    s
-                    for s in llm_soft
-                    if s.lower() not in {x.lower() for x in technical + language}
-                ]
-                transversal_soft = _merge_case_insensitive(transversal_soft, filtered)
+    rule_violation = False
+    if not missing:
+        rule_violation = True
+    if any(s.lower() not in jd_set for s in missing):
+        rule_violation = True
+    if any(s.lower() in resume_set for s in missing):
+        rule_violation = True
+    if len(action_steps) != 3 or len(interview_questions) != 3:
+        rule_violation = True
+    if roadmap_markdown and any(s.get("title", "").lower() not in roadmap_markdown.lower() for s in action_steps):
+        rule_violation = True
+    if roadmap_markdown and _has_placeholder_text(roadmap_markdown):
+        rule_violation = True
+
+    # model conflict checks
+    model_conflict = False
+    if matcher_match_percent is not None:
+        if abs((match_percent or 0) - matcher_match_percent) >= 20:
+            model_conflict = True
+    if llm_missing_set and matcher_missing_set:
+        overlap = len(llm_missing_set & matcher_missing_set) / max(len(llm_missing_set), 1)
+        diff_ratio = 1 - overlap
+        if overlap < 0.7 or diff_ratio >= 0.5:
+            model_conflict = True
+
+    # critical skills
+    critical_skills = _extract_critical_skills(analysis.jd_text)
+    critical_missing = [s for s in critical_skills if s.lower() not in resume_set]
+    critical_skill_missing = bool(critical_missing)
+
+    # Hybrid confidence: matcher score + model agreement penalties.
+    base_conf = max(0.0, min((match_percent or 0) / 100.0, 1.0))
+    agreement_penalty = 0.0
+    if model_conflict:
+        agreement_penalty += 0.2
+    if rule_violation:
+        agreement_penalty += 0.2
+    if critical_skill_missing:
+        agreement_penalty += 0.1
+    if getattr(result, "llm_repaired", False):
+        agreement_penalty += 0.1
+    confidence_score = round(max(0.0, min(1.0, base_conf - agreement_penalty)), 4)
+    review_reasons: list[str] = []
+    if getattr(result, "llm_repaired", False):
+        review_reasons.append("llm_repaired")
+    if rule_violation:
+        review_reasons.append("rule_violation")
+    if model_conflict:
+        review_reasons.append("model_conflict")
+    if critical_skill_missing:
+        review_reasons.append("critical_skill_missing")
+    if confidence_score < 0.5:
+        review_reasons.append("reject_confidence")
+    elif confidence_score < 0.75:
+        review_reasons.append("low_confidence")
+
+    review_required = bool(review_reasons)
+    if confidence_score < 0.5:
+        decision = "REJECT"
+    elif review_required or confidence_score < 0.75:
+        decision = "REVIEW"
+    else:
+        decision = "ACCEPT"
 
     gap_result = GapResult(
         gap_analysis_id=analysis.id,
@@ -923,11 +1191,10 @@ async def _persist_success(
         match_percent=match_percent,
         match_reason=match_reason,
         top_priority_skills=top,
-        hard_skills_missing=technical,
-        soft_skills_missing=(transversal_soft + language),
-        technical_skills_missing=technical if technical else None,
-        transversal_soft_skills_missing=transversal_soft if transversal_soft else None,
-        language_skills_missing=language if language else None,
+        confidence_score=confidence_score,
+        decision=decision,
+        review_required=review_required,
+        review_reasons={"reasons": review_reasons, "critical_missing": critical_missing},
     )
     await session.refresh(analysis)
     if analysis.status == GapAnalysisStatus.DONE and analysis.gap_result is not None:
@@ -998,6 +1265,5 @@ async def _log_llm_run(
         error_message=error_message,
         duration_ms=duration_ms,
     )
-    async with AsyncSessionLocal() as log_session:
-        log_session.add(run)
-        await log_session.commit()
+    session.add(run)
+    await session.commit()

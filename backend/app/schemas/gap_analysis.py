@@ -60,17 +60,15 @@ class GapAnalysisCreate(BaseModel):
 class GapResultOut(BaseModel):
     missing_skills: Any
     top_priority_skills: list[str] | None = None
-    hard_skills_missing: list[str] | None = None
-    soft_skills_missing: list[str] | None = None
-    technical_skills_missing: list[str] | None = None
-    transversal_soft_skills_missing: list[str] | None = None
-    language_skills_missing: list[str] | None = None
-    grouping_enabled: bool | None = None
     action_steps: Any
     interview_questions: Any
     roadmap_markdown: str
     match_percent: float | None = None
     match_reason: str | None = None
+    confidence_score: float | None = None
+    decision: str | None = None
+    review_required: bool | None = None
+    review_reasons: Any | None = None
 
     class Config:
         from_attributes = True

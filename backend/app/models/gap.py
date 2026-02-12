@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import String, Text, DateTime, Enum, ForeignKey, CHAR, Index, Float
+from sqlalchemy import String, Text, DateTime, Enum, ForeignKey, CHAR, Index, Float, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
@@ -57,16 +57,15 @@ class GapResult(Base):
     )
     missing_skills: Mapped[dict] = mapped_column(JSONB, nullable=False)
     top_priority_skills: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    hard_skills_missing: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    soft_skills_missing: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    technical_skills_missing: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    transversal_soft_skills_missing: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    language_skills_missing: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     action_steps: Mapped[dict] = mapped_column(JSONB, nullable=False)
     interview_questions: Mapped[dict] = mapped_column(JSONB, nullable=False)
     roadmap_markdown: Mapped[str] = mapped_column(Text, nullable=False)
     match_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
     match_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confidence_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    review_required: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    review_reasons: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     gap_analysis = relationship("GapAnalysis", back_populates="gap_result")

@@ -41,5 +41,3 @@ async def test_caching_behavior(client, db_session, monkeypatch):
     assert body2["result"]["match_percent"] == 80.0
     assert body2["result"]["match_reason"] == "Matched 8 of 10 skills"
     assert body2["result"]["top_priority_skills"] == ["a"]
-    assert body2["result"]["hard_skills_missing"] == ["a"]
-    assert body2["result"]["soft_skills_missing"] == ["b"]

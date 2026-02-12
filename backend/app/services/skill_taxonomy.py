@@ -11,6 +11,7 @@ from app.core.config import settings
 from app.db.session import AsyncSessionLocal
 from sqlalchemy import select
 from app.models.esco import EscoSkill
+from app.models.onet import OnetSkill
 
 logger = logging.getLogger("app.skill_taxonomy")
 
@@ -61,6 +62,33 @@ _STOPWORDS = {
     "key",
 }
 
+# Generic task words that should not be treated as standalone skills.
+_LOW_SIGNAL_SINGLE_TOKEN = {
+    "design",
+    "develop",
+    "development",
+    "build",
+    "building",
+    "implement",
+    "implementation",
+    "maintain",
+    "maintenance",
+    "optimize",
+    "optimization",
+    "manage",
+    "management",
+    "support",
+    "planning",
+    "analysis",
+    "analyze",
+    "testing",
+    "test",
+    "documentation",
+    "document",
+    "deployment",
+    "deploy",
+}
+
 
 def _normalize(text: str) -> str:
     return " ".join(_WORD_RE.findall(text.lower()))
@@ -68,6 +96,15 @@ def _normalize(text: str) -> str:
 
 def _tokenize(text: str) -> list[str]:
     return _normalize(text).split()
+
+
+def _is_low_signal_norm(norm: str) -> bool:
+    if not norm:
+        return True
+    parts = norm.split()
+    if len(parts) == 1 and parts[0] in _LOW_SIGNAL_SINGLE_TOKEN:
+        return True
+    return False
 
 
 def _load_esco_skills(csv_path: str) -> list[str]:
@@ -103,6 +140,8 @@ def _load_esco_skills(csv_path: str) -> list[str]:
             if len(norm) < 3:
                 continue
             if norm in _STOPWORDS:
+                continue
+            if _is_low_signal_norm(norm):
                 continue
             if len(norm.split()) == 1 and norm in _STOPWORDS:
                 continue
@@ -142,23 +181,89 @@ def _load_canonical_skills(path: str) -> list[str]:
                 continue
             if norm in _STOPWORDS:
                 continue
+            if _is_low_signal_norm(norm):
+                continue
             skills.append(line)
+    return skills
+
+
+def _load_onet_skills(skills_path: str, tech_path: str, additional_paths: list[str] | None = None) -> list[str]:
+    skills: list[str] = []
+    additional_paths = additional_paths or []
+    paths = [p for p in [skills_path, tech_path, *additional_paths] if p and os.path.exists(p)]
+    candidate_keys = {
+        "element name",
+        "title",
+        "name",
+        "commodity title",
+        "example",
+        "task",
+        "task statement",
+        "description",
+    }
+    for path in paths:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            reader = csv.DictReader(f, delimiter="\t")
+            for row in reader:
+                if not row:
+                    continue
+                lower = {k.lower(): v for k, v in row.items() if k}
+                candidates = [lower.get(k) for k in candidate_keys if k in lower]
+                for label in candidates:
+                    if not label:
+                        continue
+                    label = str(label).strip()
+                    if not label:
+                        continue
+                    norm = _normalize(label)
+                    if not norm or len(norm) < 3:
+                        continue
+                    if norm in _STOPWORDS:
+                        continue
+                    if _is_low_signal_norm(norm):
+                        continue
+                    skills.append(label)
     return skills
 
 
 @lru_cache(maxsize=1)
 def get_skill_taxonomy() -> list[str]:
-    if settings.use_esco:
+    provider = settings.taxonomy_provider
+    if provider == "esco":
         return _load_esco_skills(settings.esco_skills_csv)
+    if provider == "onet":
+        return _load_onet_skills(
+            settings.onet_skills_path,
+            settings.onet_technology_skills_path,
+            settings.onet_additional_paths,
+        )
+    if provider == "hybrid":
+        skills = []
+        skills.extend(_load_esco_skills(settings.esco_skills_csv))
+        skills.extend(
+            _load_onet_skills(
+                settings.onet_skills_path,
+                settings.onet_technology_skills_path,
+                settings.onet_additional_paths,
+            )
+        )
+        skills.extend(_load_canonical_skills(settings.canonical_skills_path))
+        return skills
     return _load_canonical_skills(settings.canonical_skills_path)
 
 
 async def get_skill_taxonomy_db() -> list[str]:
-    if not settings.use_esco:
+    if settings.taxonomy_provider not in {"esco", "onet", "hybrid"}:
         return []
     async with AsyncSessionLocal() as session:
-        res = await session.execute(select(EscoSkill.preferred_label))
-        return [r[0] for r in res.fetchall() if r[0]]
+        labels: list[str] = []
+        if settings.taxonomy_provider in {"esco", "hybrid"}:
+            res = await session.execute(select(EscoSkill.preferred_label))
+            labels.extend([r[0] for r in res.fetchall() if r[0]])
+        if settings.taxonomy_provider in {"onet", "hybrid"}:
+            res = await session.execute(select(OnetSkill.label))
+            labels.extend([r[0] for r in res.fetchall() if r[0]])
+        return labels
 
 
 @lru_cache(maxsize=1)
@@ -167,35 +272,53 @@ def get_skill_taxonomy_map() -> dict[str, str]:
     mapping: dict[str, str] = {}
     for s in skills:
         norm = _normalize(s)
-        if norm:
+        if norm and not _is_low_signal_norm(norm):
             mapping[norm] = s
     return mapping
 
 
 async def get_skill_taxonomy_map_db() -> dict[str, str]:
-    if not settings.use_esco:
+    if settings.taxonomy_provider not in {"esco", "onet", "hybrid"}:
         return {}
     mapping: dict[str, str] = {}
     async with AsyncSessionLocal() as session:
-        res = await session.execute(select(EscoSkill.preferred_label, EscoSkill.preferred_label_norm))
-        for pref, pref_norm in res.fetchall():
-            if pref and pref_norm:
-                mapping[pref_norm] = pref
-        res2 = await session.execute(select(EscoSkill.alt_labels, EscoSkill.alt_labels_norm))
-        for alt, alt_norm in res2.fetchall():
-            if isinstance(alt, list) and isinstance(alt_norm, list):
-                if len(alt) != len(alt_norm):
-                    logger.warning(
-                        f"Mismatched alt_labels lengths: alt={len(alt)}, alt_norm={len(alt_norm)}",
-                        extra={"alt_length": len(alt), "alt_norm_length": len(alt_norm)},
-                    )
-                    # Use minimum length to avoid data loss
-                    min_len = min(len(alt), len(alt_norm))
-                    alt = alt[:min_len]
-                    alt_norm = alt_norm[:min_len]
-                for a, n in zip(alt, alt_norm):
-                    if a and n and n not in mapping:
-                        mapping[n] = a
+        if settings.taxonomy_provider in {"esco", "hybrid"}:
+            res = await session.execute(select(EscoSkill.preferred_label, EscoSkill.preferred_label_norm))
+            for pref, pref_norm in res.fetchall():
+                if pref and pref_norm and pref_norm not in mapping and not _is_low_signal_norm(str(pref_norm)):
+                    mapping[pref_norm] = pref
+            res2 = await session.execute(select(EscoSkill.alt_labels, EscoSkill.alt_labels_norm))
+            for alt, alt_norm in res2.fetchall():
+                if isinstance(alt, list) and isinstance(alt_norm, list):
+                    if len(alt) != len(alt_norm):
+                        logger.warning(
+                            f"Mismatched alt_labels lengths: alt={len(alt)}, alt_norm={len(alt_norm)}",
+                            extra={"alt_length": len(alt), "alt_norm_length": len(alt_norm)},
+                        )
+                        min_len = min(len(alt), len(alt_norm))
+                        alt = alt[:min_len]
+                        alt_norm = alt_norm[:min_len]
+                    for a, n in zip(alt, alt_norm):
+                        if a and n and n not in mapping and not _is_low_signal_norm(str(n)):
+                            mapping[n] = a
+        if settings.taxonomy_provider in {"onet", "hybrid"}:
+            res = await session.execute(select(OnetSkill.label, OnetSkill.label_norm))
+            for label, label_norm in res.fetchall():
+                if label and label_norm and label_norm not in mapping and not _is_low_signal_norm(str(label_norm)):
+                    mapping[label_norm] = label
+    return mapping
+
+
+async def get_onet_skill_kind_map_db() -> dict[str, str]:
+    if settings.taxonomy_provider not in {"onet", "hybrid"}:
+        return {}
+    mapping: dict[str, str] = {}
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(select(OnetSkill.label_norm, OnetSkill.skill_kind))
+        for label_norm, skill_kind in res.fetchall():
+            if not label_norm:
+                continue
+            mapping[str(label_norm)] = str(skill_kind or "general")
     return mapping
 
 
@@ -233,7 +356,8 @@ def extract_skills(text: str) -> list[str]:
         if all(p in token_set for p in parts):
             found.append(mapping[phrase])
             seen.add(phrase)
-    return found
+    # Runtime guard in case legacy DB rows still include generic single-word entries.
+    return [s for s in found if not _is_low_signal_norm(_normalize(s))]
 
 
 def extract_missing_skills(resume_text: str, jd_text: str) -> list[str]:

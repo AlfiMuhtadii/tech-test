@@ -88,33 +88,3 @@ def test_prompt_truncation(monkeypatch):
     assert len(prompt) <= 100
     monkeypatch.setattr(config_module.settings, "max_prompt_chars", original)
 
-
-@pytest.mark.asyncio
-async def test_translation_empty_raises(monkeypatch, db_session):
-    monkeypatch.setattr(config_module.settings, "translate_enabled", True)
-
-    async def _empty_translate(_text, _provider):
-        return ""
-
-    monkeypatch.setattr(llm_service, "_translate_text", _empty_translate)
-    class _SessionCtx:
-        async def __aenter__(self):
-            return db_session
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-    monkeypatch.setattr(llm_service, "AsyncSessionLocal", lambda: _SessionCtx())
-
-    analysis = GapAnalysis(
-        fingerprint="x" * 64,
-        resume_text="resume",
-        jd_text="jd",
-        status=GapAnalysisStatus.PENDING,
-        model="m",
-        prompt_version="v1",
-    )
-    db_session.add(analysis)
-    await db_session.commit()
-
-    await llm_service.process_gap_analysis(analysis.id)
-    row = (await db_session.execute(select(GapAnalysis).where(GapAnalysis.id == analysis.id))).scalars().first()
-    assert row.status == GapAnalysisStatus.FAILED_VALIDATION

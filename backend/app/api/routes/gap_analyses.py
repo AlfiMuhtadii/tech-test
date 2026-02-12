@@ -11,8 +11,7 @@ from app.schemas.gap_analysis import (
     OccupationSuggestion,
 )
 from app.services.skill_matcher import detect_skills, suggest_occupations_semantic
-from sqlalchemy import select
-from app.models.esco import EscoOccupation
+from app.services.occupation_repository import get_occupation_candidates
 from app.services.gap_analysis_service import create_or_get_gap_analysis, get_gap_analysis
 
 
@@ -41,8 +40,8 @@ async def detect_gap_skills(payload: SkillDetectRequest) -> SkillDetectResponse:
 async def suggest_gap_occupations(
     payload: SkillDetectRequest, session: AsyncSession = Depends(get_async_session)
 ) -> OccupationSuggestResponse:
-    rows = await session.execute(select(EscoOccupation.concept_uri, EscoOccupation.preferred_label))
-    suggestions = await suggest_occupations_semantic(payload.resume_text, rows.fetchall())
+    occupations = await get_occupation_candidates(session)
+    suggestions = await suggest_occupations_semantic(payload.resume_text, occupations)
     return OccupationSuggestResponse(
         suggestions=[OccupationSuggestion(concept_uri=uri, preferred_label=label, score=score) for uri, label, score in suggestions]
     )

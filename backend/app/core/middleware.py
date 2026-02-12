@@ -43,6 +43,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._cleanup_counter = 0
         if settings.redis_url and Redis is not None:
             self._redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        if hasattr(app, "state"):
+            app.state.rate_limiter = self
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if self.max_requests <= 0:
@@ -111,3 +113,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             )
             for _, k in items[: len(self._requests) - max_keys]:
                 self._requests.pop(k, None)
+
+    async def close(self) -> None:
+        if self._redis is not None:
+            try:
+                await self._redis.aclose()
+            except Exception:  # noqa: BLE001
+                pass
