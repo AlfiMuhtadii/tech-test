@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, field_validator
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 from app.models.gap import GapAnalysisStatus
 from app.core.config import settings
@@ -88,11 +88,27 @@ class GapAnalysisOut(BaseModel):
 class SkillDetectRequest(BaseModel):
     resume_text: str = Field(min_length=1, max_length=settings.max_resume_chars)
     jd_text: str = Field(min_length=1, max_length=settings.max_jd_chars)
+    analysis_id: UUID | None = None
+
+
+class SkillDecisionOut(BaseModel):
+    skill: str
+    decision: Literal["ACCEPT", "REVIEW", "REJECT"]
+    source: str
+    role_score: float | None = None
+    role_low: float | None = None
+    role_high: float | None = None
+    conflict_with: str | None = None
+    conflict_reason: str | None = None
 
 
 class SkillDetectResponse(BaseModel):
     jd_skills: list[str]
     resume_skills: list[str]
+    skill_decisions: list[SkillDecisionOut] = Field(default_factory=list)
+    accepted_skills: list[str] = Field(default_factory=list)
+    review_skills: list[str] = Field(default_factory=list)
+    rejected_skills: list[str] = Field(default_factory=list)
 
 
 class OccupationSuggestion(BaseModel):
@@ -103,3 +119,28 @@ class OccupationSuggestion(BaseModel):
 
 class OccupationSuggestResponse(BaseModel):
     suggestions: list[OccupationSuggestion]
+
+
+class AbstractSkillReviewItemIn(BaseModel):
+    skill: str = Field(min_length=1, max_length=255)
+    human_decision: Literal["ACCEPT", "REJECT", "SKIP"]
+    reviewer: str | None = Field(default=None, max_length=128)
+    notes: str | None = Field(default=None, max_length=2000)
+    system_decision: Literal["ACCEPT", "REVIEW", "REJECT"] | None = None
+    role_score: float | None = None
+    role_low: float | None = None
+    role_high: float | None = None
+    conflict_reason: str | None = Field(default=None, max_length=255)
+
+
+class AbstractSkillReviewIn(BaseModel):
+    items: list[AbstractSkillReviewItemIn] = Field(min_length=1, max_length=50)
+
+
+class AbstractSkillReviewOut(BaseModel):
+    saved: int
+    recommended_low: float | None = None
+    recommended_high: float | None = None
+    total_labeled: int
+    positives: int
+    negatives: int

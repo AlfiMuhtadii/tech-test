@@ -4,6 +4,8 @@ import csv
 import logging
 import os
 import re
+import time
+import contextvars
 from functools import lru_cache
 from typing import Iterable
 
@@ -12,8 +14,38 @@ from app.db.session import AsyncSessionLocal
 from sqlalchemy import select
 from app.models.esco import EscoSkill
 from app.models.onet import OnetSkill
+from app.models.onet_concept import OnetConcept, OnetConceptAlias
 
 logger = logging.getLogger("app.skill_taxonomy")
+
+
+_DB_TAXONOMY_CACHE: dict[str, object] = {"expires_at": 0.0, "provider": "", "mapping": {}, "kind_map": {}}
+
+_TAXONOMY_DIAG: contextvars.ContextVar[dict[str, object]] = contextvars.ContextVar("taxonomy_diag", default={})
+
+
+def reset_taxonomy_diagnostics() -> None:
+    _TAXONOMY_DIAG.set(
+        {
+            "taxonomy_cache_hit": False,
+            "taxonomy_cache_miss": False,
+            "taxonomy_load_ms": 0.0,
+            "taxonomy_map_size": 0,
+            "taxonomy_provider": str(settings.taxonomy_provider),
+            "onet_kind_cache_hit": False,
+            "onet_kind_cache_miss": False,
+        }
+    )
+
+
+def _taxonomy_diag_update(**kwargs: object) -> None:
+    current = dict(_TAXONOMY_DIAG.get({}))
+    current.update(kwargs)
+    _TAXONOMY_DIAG.set(current)
+
+
+def get_taxonomy_diagnostics() -> dict[str, object]:
+    return dict(_TAXONOMY_DIAG.get({}))
 
 
 _WORD_RE = re.compile(r"[a-z0-9\+\#\-\.]+")
@@ -88,6 +120,28 @@ _LOW_SIGNAL_SINGLE_TOKEN = {
     "deployment",
     "deploy",
 }
+
+
+_ONET_ALLOWED_CONCEPT_TYPES = {"skill", "technology", "ability", "knowledge", "work_style", "general"}
+_ONET_GENERIC_NOISE_PHRASES = {
+    "desktop publishing software",
+    "graphical user interface development software",
+    "graphics or photo imaging software",
+}
+
+
+def _is_onet_noise_label(label_norm: str, concept_type: str) -> bool:
+    ln = str(label_norm or "").strip().lower()
+    ct = str(concept_type or "").strip().lower()
+    if not ln:
+        return True
+    if ct and ct not in _ONET_ALLOWED_CONCEPT_TYPES:
+        return True
+    if ln in _ONET_GENERIC_NOISE_PHRASES:
+        return True
+    if ln.endswith(" software") and len(ln.split()) >= 3:
+        return True
+    return False
 
 
 def _normalize(text: str) -> str:
@@ -261,8 +315,14 @@ async def get_skill_taxonomy_db() -> list[str]:
             res = await session.execute(select(EscoSkill.preferred_label))
             labels.extend([r[0] for r in res.fetchall() if r[0]])
         if settings.taxonomy_provider in {"onet", "hybrid"}:
-            res = await session.execute(select(OnetSkill.label))
-            labels.extend([r[0] for r in res.fetchall() if r[0]])
+            try:
+                res = await session.execute(select(OnetConcept.label))
+                labels.extend([r[0] for r in res.fetchall() if r[0]])
+                res_alias = await session.execute(select(OnetConceptAlias.alias_text))
+                labels.extend([r[0] for r in res_alias.fetchall() if r[0]])
+            except Exception:
+                res = await session.execute(select(OnetSkill.label))
+                labels.extend([r[0] for r in res.fetchall() if r[0]])
         return labels
 
 
@@ -278,11 +338,21 @@ def get_skill_taxonomy_map() -> dict[str, str]:
 
 
 async def get_skill_taxonomy_map_db() -> dict[str, str]:
-    if settings.taxonomy_provider not in {"esco", "onet", "hybrid"}:
+    provider = settings.taxonomy_provider
+    if provider not in {"esco", "onet", "hybrid"}:
         return {}
+    now = time.time()
+    expires_at = float(_DB_TAXONOMY_CACHE.get("expires_at") or 0.0)
+    cached_provider = str(_DB_TAXONOMY_CACHE.get("provider") or "")
+    cached_map = _DB_TAXONOMY_CACHE.get("mapping")
+    if now < expires_at and cached_provider == provider and isinstance(cached_map, dict):
+        _taxonomy_diag_update(taxonomy_cache_hit=True, taxonomy_map_size=len(cached_map), taxonomy_provider=provider)
+        return dict(cached_map)
+
     mapping: dict[str, str] = {}
+    t_db = time.perf_counter()
     async with AsyncSessionLocal() as session:
-        if settings.taxonomy_provider in {"esco", "hybrid"}:
+        if provider in {"esco", "hybrid"}:
             res = await session.execute(select(EscoSkill.preferred_label, EscoSkill.preferred_label_norm))
             for pref, pref_norm in res.fetchall():
                 if pref and pref_norm and pref_norm not in mapping and not _is_low_signal_norm(str(pref_norm)):
@@ -301,17 +371,66 @@ async def get_skill_taxonomy_map_db() -> dict[str, str]:
                     for a, n in zip(alt, alt_norm):
                         if a and n and n not in mapping and not _is_low_signal_norm(str(n)):
                             mapping[n] = a
-        if settings.taxonomy_provider in {"onet", "hybrid"}:
-            res = await session.execute(select(OnetSkill.label, OnetSkill.label_norm))
-            for label, label_norm in res.fetchall():
-                if label and label_norm and label_norm not in mapping and not _is_low_signal_norm(str(label_norm)):
-                    mapping[label_norm] = label
+        if provider in {"onet", "hybrid"}:
+            try:
+                res = await session.execute(select(OnetConcept.id, OnetConcept.label, OnetConcept.label_norm, OnetConcept.concept_type, OnetConcept.source))
+                concept_label_by_id: dict[int, str] = {}
+                concept_type_by_id: dict[int, str] = {}
+                for cid, label, label_norm, concept_type, _source in res.fetchall():
+                    if not cid or not label or not label_norm:
+                        continue
+                    norm = str(label_norm)
+                    ctype = str(concept_type or "").lower()
+                    if _is_onet_noise_label(norm, ctype):
+                        continue
+                    if norm not in mapping and not _is_low_signal_norm(norm):
+                        mapping[norm] = label
+                    concept_label_by_id[int(cid)] = str(label)
+                    concept_type_by_id[int(cid)] = ctype
+
+                res_alias = await session.execute(select(OnetConceptAlias.concept_id, OnetConceptAlias.alias_text, OnetConceptAlias.alias_norm))
+                for concept_id, alias_text, alias_norm in res_alias.fetchall():
+                    if not concept_id or not alias_norm:
+                        continue
+                    ctype = concept_type_by_id.get(int(concept_id), "")
+                    norm = str(alias_norm)
+                    if _is_onet_noise_label(norm, ctype):
+                        continue
+                    canonical = concept_label_by_id.get(int(concept_id)) or str(alias_text or "")
+                    if canonical and norm not in mapping and not _is_low_signal_norm(norm):
+                        mapping[norm] = canonical
+            except Exception:
+                res = await session.execute(select(OnetSkill.label, OnetSkill.label_norm))
+                for label, label_norm in res.fetchall():
+                    if label and label_norm and label_norm not in mapping and not _is_low_signal_norm(str(label_norm)):
+                        mapping[label_norm] = label
+
+    load_ms = (time.perf_counter() - t_db) * 1000
+    _taxonomy_diag_update(
+        taxonomy_cache_miss=True,
+        taxonomy_load_ms=round(load_ms, 2),
+        taxonomy_map_size=len(mapping),
+        taxonomy_provider=provider,
+    )
+    ttl = max(30, int(settings.esco_cache_ttl_seconds))
+    _DB_TAXONOMY_CACHE["expires_at"] = now + ttl
+    _DB_TAXONOMY_CACHE["provider"] = provider
+    _DB_TAXONOMY_CACHE["mapping"] = dict(mapping)
     return mapping
 
 
 async def get_onet_skill_kind_map_db() -> dict[str, str]:
-    if settings.taxonomy_provider not in {"onet", "hybrid"}:
+    provider = settings.taxonomy_provider
+    if provider not in {"onet", "hybrid"}:
         return {}
+    now = time.time()
+    expires_at = float(_DB_TAXONOMY_CACHE.get("expires_at") or 0.0)
+    cached_provider = str(_DB_TAXONOMY_CACHE.get("provider") or "")
+    cached_kind = _DB_TAXONOMY_CACHE.get("kind_map")
+    if now < expires_at and cached_provider == provider and isinstance(cached_kind, dict) and cached_kind:
+        _taxonomy_diag_update(onet_kind_cache_hit=True)
+        return dict(cached_kind)
+
     mapping: dict[str, str] = {}
     async with AsyncSessionLocal() as session:
         res = await session.execute(select(OnetSkill.label_norm, OnetSkill.skill_kind))
@@ -319,6 +438,12 @@ async def get_onet_skill_kind_map_db() -> dict[str, str]:
             if not label_norm:
                 continue
             mapping[str(label_norm)] = str(skill_kind or "general")
+
+    _taxonomy_diag_update(onet_kind_cache_miss=True)
+    ttl = max(30, int(settings.esco_cache_ttl_seconds))
+    _DB_TAXONOMY_CACHE["expires_at"] = now + ttl
+    _DB_TAXONOMY_CACHE["provider"] = provider
+    _DB_TAXONOMY_CACHE["kind_map"] = dict(mapping)
     return mapping
 
 

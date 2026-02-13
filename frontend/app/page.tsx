@@ -31,6 +31,26 @@ type OccupationSuggestion = {
   score: number;
 };
 
+type SkillDecision = {
+  skill: string;
+  decision: "ACCEPT" | "REVIEW" | "REJECT";
+  source: string;
+  role_score?: number | null;
+  role_low?: number | null;
+  role_high?: number | null;
+  conflict_with?: string | null;
+  conflict_reason?: string | null;
+};
+
+type DetectSkillsResponse = {
+  jd_skills: string[];
+  resume_skills: string[];
+  skill_decisions?: SkillDecision[];
+  accepted_skills?: string[];
+  review_skills?: string[];
+  rejected_skills?: string[];
+};
+
 const DEFAULT_MODEL = "gpt-4o-mini";
 const DEFAULT_PROMPT_VERSION = "v1";
 
@@ -49,6 +69,9 @@ export default function HomePage() {
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [occupationSuggestions, setOccupationSuggestions] = useState<OccupationSuggestion[]>([]);
   const [fetchErrors, setFetchErrors] = useState(0);
+  const [skillDecisions, setSkillDecisions] = useState<SkillDecision[]>([]);
+  const [reviewSavingSkill, setReviewSavingSkill] = useState<string | null>(null);
+  const [reviewInfo, setReviewInfo] = useState<string | null>(null);
 
   const fetchStatus = useCallback(async (id: string) => {
     const data = await apiGet<GapAnalysisResponse>(`/api/v1/gap-analyses/${id}`);
@@ -166,13 +189,15 @@ export default function HomePage() {
     setError(null);
     setUserMessage(null);
     try {
-      const data = await apiPost<{ jd_skills: string[]; resume_skills: string[] }>(
+      const data = await apiPost<DetectSkillsResponse>(
         "/api/v1/gap-analyses/detect-skills",
-        { resume_text: resumeText, jd_text: jdText }
+        { resume_text: resumeText, jd_text: jdText, analysis_id: analysisId ?? null }
       );
       setJdSkills(data.jd_skills);
       setResumeSkills(data.resume_skills);
       setSelectedSkills(data.jd_skills);
+      setSkillDecisions(Array.isArray(data.skill_decisions) ? data.skill_decisions : []);
+      setReviewInfo(null);
       const occ = await apiPost<{ suggestions: OccupationSuggestion[] }>(
         "/api/v1/gap-analyses/suggest-occupations",
         { resume_text: resumeText, jd_text: jdText }
@@ -182,6 +207,46 @@ export default function HomePage() {
       setError("Skill detection failed");
     }
   };
+
+  const submitReviewDecision = async (
+    item: SkillDecision,
+    decision: "ACCEPT" | "REJECT" | "SKIP"
+  ) => {
+    setError(null);
+    setReviewInfo(null);
+    if (!analysisId) {
+      setError("Run Gap Analysis first so review can be saved to an analysis record.");
+      return;
+    }
+    setReviewSavingSkill(item.skill);
+    try {
+      await apiPost(`/api/v1/gap-analyses/${analysisId}/abstract-skill-reviews`, {
+        items: [
+          {
+            skill: item.skill,
+            human_decision: decision,
+            reviewer: "ui",
+            notes: "",
+            system_decision: item.decision,
+            role_score: item.role_score ?? null,
+            role_low: item.role_low ?? null,
+            role_high: item.role_high ?? null,
+            conflict_reason: item.conflict_reason ?? null,
+          },
+        ],
+      });
+      setSkillDecisions((prev) =>
+        prev.map((d) => (d.skill === item.skill ? { ...d, decision } : d))
+      );
+      setReviewInfo(`Saved review for ${item.skill}: ${decision}`);
+    } catch {
+      setError("Failed to save review decision");
+    } finally {
+      setReviewSavingSkill(null);
+    }
+  };
+
+  const reviewItems = skillDecisions.filter((d) => d.decision === "REVIEW");
 
   const missingSkillsRaw = result?.missing_skills;
   let missingSkills: string[] = [];
@@ -426,6 +491,55 @@ export default function HomePage() {
                   );
                 })}
               </div>
+            </div>
+          </div>
+        )}
+
+        {reviewItems.length > 0 && (
+          <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50/70 p-5 shadow-sm">
+            <div className="space-y-3">
+              <h2 className="text-lg font-semibold text-amber-900">Review Required Skills</h2>
+              <p className="text-xs text-amber-800">
+                These items need HR confirmation before being treated as final.
+              </p>
+              <div className="space-y-2">
+                {reviewItems.map((item) => (
+                  <div key={item.skill} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2">
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">{item.skill}</div>
+                      {typeof item.role_score === "number" && (
+                        <div className="text-xs text-slate-500">
+                          role_score: {item.role_score.toFixed(4)}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        className="rounded-lg bg-emerald-100 px-2 py-1 text-xs font-semibold text-emerald-800 disabled:opacity-50"
+                        disabled={reviewSavingSkill === item.skill}
+                        onClick={() => submitReviewDecision(item, "ACCEPT")}
+                      >
+                        Accept
+                      </button>
+                      <button
+                        className="rounded-lg bg-rose-100 px-2 py-1 text-xs font-semibold text-rose-800 disabled:opacity-50"
+                        disabled={reviewSavingSkill === item.skill}
+                        onClick={() => submitReviewDecision(item, "REJECT")}
+                      >
+                        Reject
+                      </button>
+                      <button
+                        className="rounded-lg bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-700 disabled:opacity-50"
+                        disabled={reviewSavingSkill === item.skill}
+                        onClick={() => submitReviewDecision(item, "SKIP")}
+                      >
+                        Skip
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {reviewInfo && <div className="text-xs font-medium text-emerald-700">{reviewInfo}</div>}
             </div>
           </div>
         )}

@@ -2,10 +2,20 @@ from __future__ import annotations
 
 import math
 import re
+import logging
+import time
+from collections import defaultdict
 from typing import Iterable
+from uuid import UUID
+
+from sqlalchemy import select
 
 from app.core.config import settings
-from app.services.embedding_provider import get_embedding_provider
+from app.services.embedding_provider import (
+    get_embedding_provider,
+    get_embedding_diagnostics,
+    reset_embedding_diagnostics,
+)
 from app.services.skill_taxonomy import (
     extract_missing_skills,
     extract_skills,
@@ -13,42 +23,151 @@ from app.services.skill_taxonomy import (
     get_skill_taxonomy,
     get_skill_taxonomy_map,
     get_skill_taxonomy_map_db,
+    get_taxonomy_diagnostics,
+    reset_taxonomy_diagnostics,
 )
 from app.services.skill_ontology import collapse_parent_child_skills
+from app.db.session import AsyncSessionLocal
+from app.models.skill_ontology import SkillAlias
+from app.models.onet import OnetSkill
+from app.models.gap import AbstractSkillReview
 
 
 _WORD_RE = re.compile(r"[a-z0-9\+\#\-\.]+")
 _SKILL_STOPWORDS = {"on", "of", "and", "the", "for", "to", "in", "with", "as", "at"}
 _MAX_EMBEDDING_CANDIDATES = 500
-_ABSTRACT_SKILL_RULES: dict[str, tuple[str, ...]] = {
-    "leadership": (
-        "leadership",
-        "lead team",
-        "leading team",
-        "team lead",
-        "memimpin tim",
-        "kepemimpinan",
-    ),
-    "communication": (
-        "communication",
-        "stakeholder communication",
-        "komunikasi",
-        "berkomunikasi",
-    ),
-    "problem solving": (
-        "problem solving",
-        "solve problems",
-        "pemecahan masalah",
-        "menyelesaikan masalah",
-    ),
-    "collaboration": (
-        "collaboration",
-        "cross functional",
-        "teamwork",
-        "kolaborasi",
-        "kerja sama",
-    ),
+_LOW_SIGNAL_SINGLE_MATCH = {
+    "social",
+    "communication",
+    "design",
+    "development",
+    "management",
+    "software",
 }
+_ABSTRACT_SOURCE_HINTS = (
+    "onet_work_styles",
+    "onet_abilities",
+    "onet_knowledge",
+)
+_ABSTRACT_GROUNDING_SOURCE_HINTS = (
+    "onet_work_styles",
+    "onet_abilities",
+    "onet_knowledge",
+    "onet_work_activities",
+    "onet_task_statements",
+)
+_ABSTRACT_CACHE: dict[str, object] = {"expires_at": 0.0, "profiles": {}}
+_ABSTRACT_RESPONSIBILITY_EVIDENCE: dict[str, dict[str, tuple[str, ...]]] = {
+    "leadership": {
+        "verbs": (
+            "guide",
+            "guided",
+            "guiding",
+            "oversee",
+            "oversees",
+            "overseeing",
+            "oversaw",
+            "mentor",
+            "mentored",
+            "mentoring",
+            "manage",
+            "manages",
+            "managed",
+            "managing",
+            "lead",
+            "leads",
+            "led",
+            "leading",
+            "coordinate",
+            "coordinated",
+            "coordinating",
+            "direct",
+            "directed",
+            "directing",
+            "drive",
+            "drove",
+            "driving",
+            "own",
+            "owned",
+            "ownership",
+            "responsible",
+            "responsible for",
+            "accountable",
+            "act as main pic",
+            "main pic",
+            "memimpin",
+            "mengelola",
+            "membimbing",
+            "mengkoordinasi",
+            "koordinasi",
+            "bertanggung jawab",
+            "penanggung jawab",
+        ),
+        "scope": (
+            "team",
+            "teams",
+            "tim",
+            "junior",
+            "member",
+            "members",
+            "anggota",
+            "designer",
+            "designers",
+            "engineer",
+            "engineers",
+            "project",
+            "projects",
+            "campaign",
+            "campaigns",
+            "delivery",
+            "deliveries",
+            "project delivery",
+            "execution",
+            "eksekusi",
+            "proyek",
+        ),
+    }
+}
+_ABSTRACT_ROLE_PROTOTYPES: dict[str, dict[str, tuple[str, ...]]] = {
+    "leadership": {
+        "positive": (
+            "Led a cross functional team to deliver project outcomes.",
+            "Managed junior team members and owned delivery execution.",
+            "Responsible for guiding designers and coordinating campaign delivery.",
+            "Acted as the primary owner for end-to-end campaign execution.",
+            "Responsible for leading project delivery across stakeholders.",
+            "Oversaw junior designers and coordinated delivery quality.",
+            "Owned project delivery outcomes and guided junior team members.",
+            "Entrusted with complete delivery ownership across stakeholders.",
+            "Directed cross-functional alignment to unblock execution.",
+            "Oversaw project delivery, quality, and timeline accountability.",
+            "Mentored junior contributors and coordinated team priorities.",
+            "Memimpin tim lintas fungsi untuk menyelesaikan proyek tepat waktu.",
+            "Mengelola tim kecil dan besar serta bertanggung jawab atas hasil.",
+            "Bertanggung jawab mengarahkan tim untuk eksekusi kampanye end-to-end.",
+            "Menjadi PIC utama untuk eksekusi dan hasil proyek.",
+            "Mengarahkan kolaborasi lintas tim untuk mencapai target.",
+            "Mengawasi delivery proyek dari perencanaan hingga rilis.",
+        ),
+        "negative": (
+            "Implemented assigned tasks as an individual contributor.",
+            "Supported team initiatives under manager direction.",
+            "Worked on visual assets based on provided briefs.",
+            "Contributed to tasks with no ownership of delivery decisions.",
+            "Executed tickets assigned by lead without team coordination responsibility.",
+            "Mengerjakan tugas desain sesuai arahan atasan.",
+            "Membantu eksekusi proyek sebagai kontributor individual.",
+            "Fokus pada output individual tanpa tanggung jawab koordinasi tim.",
+        ),
+    }
+}
+
+_ABSTRACT_CONFLICT_PAIRS: tuple[tuple[str, str], ...] = (
+    ("leadership", "ownership"),
+)
+
+
+logger = logging.getLogger("app.skill_matcher")
 
 
 def _skill_key(value: str) -> str:
@@ -63,6 +182,120 @@ async def _combined_taxonomy_map() -> dict[str, str]:
         merged.update(db_map)
         return merged
     return db_map
+
+
+async def _load_abstract_profiles() -> dict[str, dict[str, list[str] | set[str]]]:
+    now = time.time()
+    expires_at = float(_ABSTRACT_CACHE.get("expires_at") or 0.0)
+    cached = _ABSTRACT_CACHE.get("profiles")
+    if now < expires_at and isinstance(cached, dict):
+        return cached  # type: ignore[return-value]
+
+    profiles: dict[str, dict[str, list[str] | set[str]]] = {}
+    grounding_corpus: list[str] = []
+    async with AsyncSessionLocal() as session:
+        rows = (await session.execute(select(SkillAlias.source, SkillAlias.source_key, SkillAlias.source_label))).all()
+        for source, source_key, source_label in rows:
+            src = str(source or "").lower()
+            if not any(src.startswith(h) for h in _ABSTRACT_SOURCE_HINTS):
+                continue
+            key = _skill_key(str(source_key or ""))
+            if not key:
+                continue
+            prof = profiles.setdefault(key, {"aliases": set(), "grounding": []})
+            aliases = prof["aliases"]
+            if isinstance(aliases, set):
+                aliases.add(key)
+                label_key = _skill_key(str(source_label or ""))
+                if label_key:
+                    aliases.add(label_key)
+            grounding = prof["grounding"]
+            if isinstance(grounding, list):
+                label = str(source_label or "").strip()
+                if label and label not in grounding:
+                    grounding.append(label)
+        corpus_rows = (
+            await session.execute(
+                select(OnetSkill.source, OnetSkill.label).where(OnetSkill.source.in_(_ABSTRACT_GROUNDING_SOURCE_HINTS))
+            )
+        ).all()
+        for source, label in corpus_rows:
+            src = str(source or "").lower()
+            if not any(src.startswith(h) for h in _ABSTRACT_GROUNDING_SOURCE_HINTS):
+                continue
+            txt = str(label or "").strip()
+            if txt:
+                grounding_corpus.append(txt)
+        # Backward-compatibility path: older ontology sync wrote O*NET aliases with source="onet".
+        # If no abstract profile found via SkillAlias source hints, load directly from OnetSkill by source.
+        if not profiles:
+            onet_rows = (
+                await session.execute(
+                    select(OnetSkill.source, OnetSkill.label_norm, OnetSkill.label).where(
+                        OnetSkill.source.in_(_ABSTRACT_SOURCE_HINTS)
+                    )
+                )
+            ).all()
+            for _source, label_norm, label in onet_rows:
+                key = _skill_key(str(label_norm or label or ""))
+                if not key:
+                    continue
+                prof = profiles.setdefault(key, {"aliases": set(), "grounding": []})
+                aliases = prof["aliases"]
+                if isinstance(aliases, set):
+                    aliases.add(key)
+                    label_key = _skill_key(str(label or ""))
+                    if label_key:
+                        aliases.add(label_key)
+                grounding = prof["grounding"]
+                if isinstance(grounding, list):
+                    norm_label = str(label or "").strip()
+                    if norm_label and norm_label not in grounding:
+                        grounding.append(norm_label)
+            if onet_rows:
+                logger.info(
+                    "abstract_profiles_from_onet_skills",
+                    extra={"profile_count": len(profiles), "rows": len(onet_rows)},
+                )
+
+    # Enrich each abstract skill with definition/task grounding lines from O*NET corpus.
+    for key, prof in profiles.items():
+        aliases_obj = prof.get("aliases", set())
+        aliases = aliases_obj if isinstance(aliases_obj, set) else set()
+        alias_tokens = [set(_tokens(a)) for a in aliases if a]
+        alias_tokens = [t for t in alias_tokens if t]
+        if not alias_tokens:
+            continue
+        grounding_obj = prof.get("grounding", [])
+        grounding = grounding_obj if isinstance(grounding_obj, list) else []
+        seen_grounding = {g.strip().lower() for g in grounding if str(g).strip()}
+        for line in grounding_corpus:
+            line_norm_tokens = set(_tokens(line))
+            if not line_norm_tokens:
+                continue
+            hit = False
+            for toks in alias_tokens:
+                if toks <= line_norm_tokens:
+                    hit = True
+                    break
+                overlap = len(toks & line_norm_tokens)
+                if overlap >= 1 and len(toks) >= 1 and len(line_norm_tokens) >= 3:
+                    hit = True
+                    break
+            if not hit:
+                continue
+            lk = line.strip().lower()
+            if lk in seen_grounding:
+                continue
+            grounding.append(line)
+            seen_grounding.add(lk)
+            if len(grounding) >= 12:
+                break
+
+    ttl = max(30, int(settings.esco_cache_ttl_seconds))
+    _ABSTRACT_CACHE["expires_at"] = now + ttl
+    _ABSTRACT_CACHE["profiles"] = profiles
+    return profiles
 
 
 def _weight_general() -> float:
@@ -120,6 +353,127 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
+def _centroid(vectors: list[list[float]]) -> list[float]:
+    if not vectors:
+        return []
+    dim = len(vectors[0])
+    if dim == 0:
+        return []
+    out = [0.0] * dim
+    for vec in vectors:
+        if len(vec) != dim:
+            continue
+        for i, value in enumerate(vec):
+            out[i] += value
+    count = float(len(vectors))
+    return [v / count for v in out]
+
+
+def _mean_top_k(values: list[float], k: int = 3) -> float:
+    if not values:
+        return 0.0
+    n = max(1, min(k, len(values)))
+    top = sorted(values, reverse=True)[:n]
+    return sum(top) / float(n)
+
+
+def _role_semantic_score(
+    resume_vecs: list[list[float]],
+    positive_vecs: list[list[float]],
+    negative_vecs: list[list[float]],
+) -> float:
+    if not resume_vecs or not positive_vecs:
+        return 0.0
+    pos_center = _centroid(positive_vecs)
+    neg_center = _centroid(negative_vecs) if negative_vecs else []
+    pos_center_sim = max((_cosine(rv, pos_center) for rv in resume_vecs), default=0.0)
+    neg_center_sim = max((_cosine(rv, neg_center) for rv in resume_vecs), default=0.0) if neg_center else 0.0
+    pos_pair_sims = [_cosine(rv, pv) for rv in resume_vecs for pv in positive_vecs]
+    neg_pair_sims = [_cosine(rv, nv) for rv in resume_vecs for nv in negative_vecs] if negative_vecs else []
+    pos_sim = max(pos_center_sim, _mean_top_k(pos_pair_sims, k=3))
+    neg_sim = max(neg_center_sim, _mean_top_k(neg_pair_sims, k=3))
+    return pos_sim - neg_sim
+
+
+def _abstract_role_decision(score: float) -> tuple[str, float, float]:
+    low = float(settings.abstract_role_review_low)
+    high = float(settings.abstract_role_review_high)
+    if high < low:
+        low, high = high, low
+    if score >= high:
+        return "ACCEPT", low, high
+    if score < low:
+        return "REJECT", low, high
+    return "REVIEW", low, high
+
+
+def score_abstract_skill_sync(resume_text: str, skill: str, embeddings: tuple[list[list[float]], list[float], list[list[float]], list[list[float]], list[list[float]]], abstract_profiles: dict[str, dict[str, list[str] | set[str]]]) -> float:
+    resume_vecs, skill_vec, definition_vecs, pos_vecs, neg_vecs = embeddings
+    key = _skill_key(skill)
+    if not resume_vecs or not key:
+        return -1.0
+    skill_best = max((_cosine(rv, skill_vec) for rv in resume_vecs), default=0.0)
+    grounding_best = max((_cosine(rv, gv) for rv in resume_vecs for gv in definition_vecs), default=0.0)
+    role_score = _role_semantic_score(resume_vecs, pos_vecs, neg_vecs)
+    semantic_score = max(skill_best, grounding_best)
+    evidence_bonus = 0.05 if _rule_validate_abstract_skill(skill, resume_text, abstract_profiles) else 0.0
+    return (0.7 * semantic_score) + (0.3 * role_score) + evidence_bonus
+
+
+async def score_abstract_skill(resume_text: str, skill: str) -> float:
+    text = str(resume_text or '').strip()
+    key = _skill_key(skill)
+    if not text or not key:
+        return -1.0
+    abstract_profiles = await _load_abstract_profiles()
+    profile = abstract_profiles.get(key)
+    if not profile:
+        return -1.0
+    provider = get_embedding_provider()
+    if provider is None:
+        return 1.0 if _rule_validate_abstract_skill(skill, text, abstract_profiles) else -1.0
+    chunks = _resume_chunks(text)
+    if not chunks:
+        return -1.0
+    grounding_obj = profile.get('grounding', [])
+    grounding = grounding_obj if isinstance(grounding_obj, list) else []
+    abstract_definition_items = [g.strip() for g in grounding[:8] if str(g).strip()]
+    role_items: list[tuple[str, str]] = []
+    for g in grounding[:6]:
+        g_norm = str(g).strip()
+        if g_norm:
+            role_items.append(('pos', g_norm))
+    proto = _ABSTRACT_ROLE_PROTOTYPES.get(key, {})
+    for p in proto.get('positive', ())[:8]:
+        txt = str(p).strip()
+        if txt:
+            role_items.append(('pos', txt))
+    for n in proto.get('negative', ())[:8]:
+        txt = str(n).strip()
+        if txt:
+            role_items.append(('neg', txt))
+    texts = chunks + [str(skill).strip()] + abstract_definition_items + [t for _, t in role_items]
+    try:
+        vectors = await provider.embed_texts(texts)
+    except Exception:
+        return 1.0 if _rule_validate_abstract_skill(skill, text, abstract_profiles) else -1.0
+    if not vectors or len(vectors) != len(texts):
+        return 1.0 if _rule_validate_abstract_skill(skill, text, abstract_profiles) else -1.0
+    resume_vecs = vectors[:len(chunks)]
+    skill_vec = vectors[len(chunks)]
+    definition_offset = len(chunks) + 1
+    definition_vecs = vectors[definition_offset:definition_offset + len(abstract_definition_items)]
+    role_vecs = vectors[definition_offset + len(abstract_definition_items):]
+    pos_vecs: list[list[float]] = []
+    neg_vecs: list[list[float]] = []
+    for (kind, _), vec in zip(role_items, role_vecs):
+        if kind == 'pos':
+            pos_vecs.append(vec)
+        else:
+            neg_vecs.append(vec)
+    return score_abstract_skill_sync(text, skill, (resume_vecs, skill_vec, definition_vecs, pos_vecs, neg_vecs), abstract_profiles)
+
+
 def _weighted_match_percent(
     jd_skills: list[str],
     missing: list[str],
@@ -153,7 +507,8 @@ async def match_skills(
         jd_skills = await collapse_parent_child_skills([s.strip() for s in jd_skills_override if s.strip()])
         resume_detected = await collapse_parent_child_skills(extract_skills(resume_text))
         semantic_matched = await _semantic_resume_match(resume_text, jd_skills)
-        rule_matched = _rule_based_resume_matches(jd_skills, resume_text)
+        abstract_profiles = await _load_abstract_profiles()
+        rule_matched = _rule_based_resume_matches(jd_skills, resume_text, abstract_profiles)
         resume_skills = set(resume_detected) | set(semantic_matched) | set(rule_matched)
         matched = [s for s in jd_skills if s in resume_skills]
         missing = [s for s in jd_skills if s not in resume_skills]
@@ -276,7 +631,36 @@ def _filter_missing_by_jd_text(missing: list[str], jd_text: str) -> tuple[list[s
     return filtered, removed
 
 
-async def detect_skills(resume_text: str, jd_text: str) -> tuple[list[str], list[str]]:
+async def _get_human_review_overrides(analysis_id: UUID | None) -> dict[str, str]:
+    if analysis_id is None:
+        return {}
+    async with AsyncSessionLocal() as session:
+        rows = (
+            await session.execute(
+                select(AbstractSkillReview.skill_key, AbstractSkillReview.human_decision).where(
+                    AbstractSkillReview.gap_analysis_id == analysis_id
+                )
+            )
+        ).all()
+    out: dict[str, str] = {}
+    for skill_key, human_decision in rows:
+        key = _skill_key(str(skill_key or ""))
+        if not key:
+            continue
+        dec = str(getattr(human_decision, "value", human_decision) or "").upper()
+        if dec in {"ACCEPT", "REJECT", "SKIP"}:
+            out[key] = dec
+    return out
+
+
+async def detect_skills_with_decisions(
+    resume_text: str,
+    jd_text: str,
+    analysis_id: UUID | None = None,
+) -> tuple[list[str], list[str], list[dict[str, object]]]:
+    reset_taxonomy_diagnostics()
+    reset_embedding_diagnostics()
+    t_total = time.perf_counter()
     taxonomy_map = await _combined_taxonomy_map()
     if taxonomy_map:
         jd_skills = await collapse_parent_child_skills(_extract_skills_from_map(jd_text, taxonomy_map))
@@ -285,10 +669,18 @@ async def detect_skills(resume_text: str, jd_text: str) -> tuple[list[str], list
         jd_skills = await collapse_parent_child_skills(extract_skills(jd_text))
         resume_skills = await collapse_parent_child_skills(extract_skills(resume_text))
 
-    semantic_resume_matches = await _semantic_resume_match(resume_text, jd_skills)
+    t_sem = time.perf_counter()
+    semantic_resume_matches, semantic_audit = await _semantic_resume_match_with_audit(resume_text, jd_skills)
+    semantic_match_ms = (time.perf_counter() - t_sem) * 1000
+    semantic_keys = {_skill_key(str(a.get("skill_key") or a.get("skill") or "")) for a in semantic_audit}
+    accepted_abstract = [str(a.get("skill")) for a in semantic_audit if str(a.get("decision", "")).upper() == "ACCEPT"]
+    non_abstract_semantic = [s for s in semantic_resume_matches if _skill_key(s) not in semantic_keys]
+    semantic_resume_matches = _dedupe(non_abstract_semantic + accepted_abstract)
+
     if semantic_resume_matches:
         resume_skills = _dedupe(resume_skills + semantic_resume_matches)
-    rule_resume_matches = _rule_based_resume_matches(jd_skills, resume_text)
+    abstract_profiles = await _load_abstract_profiles()
+    rule_resume_matches = _rule_based_resume_matches(jd_skills, resume_text, abstract_profiles)
     if rule_resume_matches:
         resume_skills = _dedupe(resume_skills + rule_resume_matches)
 
@@ -300,6 +692,113 @@ async def detect_skills(resume_text: str, jd_text: str) -> tuple[list[str], list
     jd_skills = list(dict.fromkeys(jd_skills))
     resume_skills = list(dict.fromkeys(resume_skills))
 
+    resume_key_set = {_skill_key(s) for s in resume_skills}
+    audit_by_key = {
+        _skill_key(str(a.get("skill_key") or a.get("skill") or "")): a
+        for a in semantic_audit
+        if _skill_key(str(a.get("skill_key") or a.get("skill") or ""))
+    }
+    human_overrides = await _get_human_review_overrides(analysis_id)
+
+    decisions: list[dict[str, object]] = []
+    for skill in jd_skills:
+        key = _skill_key(skill)
+        audit = audit_by_key.get(key)
+        if audit is not None:
+            decisions.append(
+                {
+                    "skill": skill,
+                    "decision": str(audit.get("decision", "REJECT")).upper(),
+                    "source": "abstract_semantic",
+                    "role_score": audit.get("role_score"),
+                    "role_low": audit.get("role_low"),
+                    "role_high": audit.get("role_high"),
+                    "conflict_with": audit.get("conflict_with"),
+                    "conflict_reason": audit.get("conflict_reason"),
+                }
+            )
+            continue
+        decisions.append(
+            {
+                "skill": skill,
+                "decision": "ACCEPT" if key in resume_key_set else "REJECT",
+                "source": "deterministic",
+                "role_score": None,
+                "role_low": None,
+                "role_high": None,
+                "conflict_with": None,
+                "conflict_reason": None,
+            }
+        )
+
+    if human_overrides:
+        decision_by_key = {
+            _skill_key(str(d.get("skill", ""))): d
+            for d in decisions
+            if _skill_key(str(d.get("skill", "")))
+        }
+        resume_key_set = {_skill_key(s) for s in resume_skills}
+        for key, human_decision in human_overrides.items():
+            if human_decision == "SKIP":
+                continue
+            row = decision_by_key.get(key)
+            if row is None:
+                label = next((s for s in jd_skills if _skill_key(s) == key), key)
+                row = {
+                    "skill": label,
+                    "decision": human_decision,
+                    "source": "human_override",
+                    "role_score": None,
+                    "role_low": None,
+                    "role_high": None,
+                    "conflict_with": None,
+                    "conflict_reason": "human_override",
+                }
+                decisions.append(row)
+                decision_by_key[key] = row
+            else:
+                row["decision"] = human_decision
+                row["source"] = "human_override"
+                row["conflict_reason"] = "human_override"
+            if human_decision == "ACCEPT":
+                if key not in resume_key_set:
+                    resume_skills.append(str(row.get("skill") or key))
+                    resume_key_set.add(key)
+            elif human_decision == "REJECT":
+                resume_skills = [s for s in resume_skills if _skill_key(s) != key]
+                resume_key_set = {_skill_key(s) for s in resume_skills}
+
+    total_ms = (time.perf_counter() - t_total) * 1000
+    tax_diag = get_taxonomy_diagnostics()
+    emb_diag = get_embedding_diagnostics()
+    logger.info(
+        "detect_skills_runtime",
+        extra={
+            "total_ms": round(total_ms, 2),
+            "semantic_match_ms": round(semantic_match_ms, 2),
+            "resume_chunk_count": len(_resume_chunks(resume_text)),
+            "embed_batch_size": int(emb_diag.get("embed_batch_size", 0) or 0),
+            "embedding_cache_hit": bool(emb_diag.get("embedding_cache_hit", False)),
+            "embedding_local_hits": int(emb_diag.get("embedding_local_hits", 0) or 0),
+            "embedding_l2_hits": int(emb_diag.get("embedding_l2_hits", 0) or 0),
+            "embedding_miss_count": int(emb_diag.get("embedding_miss_count", 0) or 0),
+            "embedding_http_calls": int(emb_diag.get("embedding_http_calls", 0) or 0),
+            "embedding_http_ms": float(emb_diag.get("embedding_http_ms", 0.0) or 0.0),
+            "taxonomy_cache_hit": bool(tax_diag.get("taxonomy_cache_hit", False)),
+            "taxonomy_load_ms": float(tax_diag.get("taxonomy_load_ms", 0.0) or 0.0),
+            "taxonomy_map_size": int(tax_diag.get("taxonomy_map_size", 0) or 0),
+            "taxonomy_provider": str(tax_diag.get("taxonomy_provider", "")),
+            "onet_kind_cache_hit": bool(tax_diag.get("onet_kind_cache_hit", False)),
+            "is_cold_start": bool(
+                not emb_diag.get("embedding_cache_hit", False) or not tax_diag.get("taxonomy_cache_hit", False)
+            ),
+        },
+    )
+    return jd_skills, resume_skills, decisions
+
+
+async def detect_skills(resume_text: str, jd_text: str) -> tuple[list[str], list[str]]:
+    jd_skills, resume_skills, _ = await detect_skills_with_decisions(resume_text, jd_text, None)
     return jd_skills, resume_skills
 
 
@@ -320,67 +819,289 @@ def _resume_chunks(text: str) -> list[str]:
     if not raw:
         return []
     parts = re.split(r"[\n\r]+|[.!?;:]+", raw)
-    chunks = [p.strip() for p in parts if p and p.strip()]
+    chunks: list[str] = []
+    for p in parts:
+        item = p.strip()
+        if not item:
+            continue
+        # Further split long clauses by comma to preserve responsibility phrases.
+        if "," in item and len(item) > 24:
+            for sub in item.split(","):
+                sub_item = sub.strip()
+                if sub_item:
+                    chunks.append(sub_item)
+            continue
+        chunks.append(item)
     if not chunks:
         return [raw]
-    return chunks[:40]
+    return chunks[:60]
 
 
-def _rule_validate_abstract_skill(skill: str, resume_text: str) -> bool:
+def _rule_validate_abstract_skill(
+    skill: str,
+    resume_text: str,
+    abstract_profiles: dict[str, dict[str, list[str] | set[str]]] | None = None,
+) -> bool:
+    if abstract_profiles is None:
+        # Non-abstract skills pass this gate; abstract checks are applied only when profiles are provided.
+        return True
     key = " ".join(_WORD_RE.findall(str(skill).lower()))
     if not key:
         return False
-    patterns = _ABSTRACT_SKILL_RULES.get(key)
-    if not patterns:
+    profile = abstract_profiles.get(key)
+    if not profile:
         return True
+    patterns_obj = profile.get("aliases", set())
+    patterns = patterns_obj if isinstance(patterns_obj, set) else set()
+    if not patterns:
+        return False
     low = str(resume_text or "").lower()
-    return any(p in low for p in patterns)
+    low_norm = " ".join(_WORD_RE.findall(low))
+    for p in patterns:
+        p_norm = _skill_key(str(p))
+        if not p_norm:
+            continue
+        if p_norm in low_norm:
+            return True
+        # Strict token evidence for abstract skills: prevent semantic-only false positives.
+        token_parts = [t for t in _tokens(p_norm) if t not in _SKILL_STOPWORDS]
+        if token_parts and all(tp in low_norm.split() for tp in token_parts):
+            return True
+    # Responsibility-verb classifier for abstract skills to reduce false negatives.
+    evidence = _ABSTRACT_RESPONSIBILITY_EVIDENCE.get(key)
+    if evidence:
+        verb_hits = any(v in low_norm for v in evidence.get("verbs", ()))
+        scope_hits = any(s in low_norm for s in evidence.get("scope", ()))
+        if verb_hits and scope_hits:
+            return True
+    return False
 
 
-def _rule_based_resume_matches(jd_skills: list[str], resume_text: str) -> list[str]:
-    matched: list[str] = []
-    for skill in jd_skills:
-        if _rule_validate_abstract_skill(skill, resume_text):
-            matched.append(skill)
-    return _dedupe(matched)
+def _rule_based_resume_matches(
+    jd_skills: list[str],
+    resume_text: str,
+    abstract_profiles: dict[str, dict[str, list[str] | set[str]]] | None = None,
+) -> list[str]:
+    # Abstract skill matching is gated by semantic + grounding + role score.
+    # If embeddings are unavailable, do not emit abstract skills from heuristics.
+    _ = jd_skills, resume_text, abstract_profiles
+    return []
 
 
-async def _semantic_resume_match(resume_text: str, jd_skills: list[str]) -> list[str]:
+def _apply_abstract_conflicts(audit: list[dict[str, object]]) -> list[dict[str, object]]:
+    if not audit:
+        return audit
+    margin = max(0.0, float(settings.abstract_conflict_margin))
+    by_key: dict[str, dict[str, object]] = {}
+    for item in audit:
+        key = _skill_key(str(item.get("skill_key") or item.get("skill") or ""))
+        if not key:
+            continue
+        by_key[key] = item
+    for a_key, b_key in _ABSTRACT_CONFLICT_PAIRS:
+        left = by_key.get(a_key)
+        right = by_key.get(b_key)
+        if not left or not right:
+            continue
+        left_dec = str(left.get("decision", "")).upper()
+        right_dec = str(right.get("decision", "")).upper()
+        if left_dec == "REJECT" or right_dec == "REJECT":
+            continue
+        left_score = float(left.get("role_score") or 0.0)
+        right_score = float(right.get("role_score") or 0.0)
+        diff = abs(left_score - right_score)
+        if diff <= margin:
+            left["decision"] = "REVIEW"
+            right["decision"] = "REVIEW"
+            left["conflict_with"] = b_key
+            right["conflict_with"] = a_key
+            left["conflict_reason"] = "abstract_conflict_ambiguous"
+            right["conflict_reason"] = "abstract_conflict_ambiguous"
+            continue
+        if left_score > right_score:
+            right["decision"] = "REVIEW"
+            right["conflict_with"] = a_key
+            right["conflict_reason"] = "abstract_conflict_demoted"
+        else:
+            left["decision"] = "REVIEW"
+            left["conflict_with"] = b_key
+            left["conflict_reason"] = "abstract_conflict_demoted"
+    return audit
+
+
+async def _semantic_resume_match_with_audit(
+    resume_text: str,
+    jd_skills: list[str],
+) -> tuple[list[str], list[dict[str, object]]]:
     if not resume_text.strip() or not jd_skills:
-        return []
+        return [], []
+    abstract_profiles = await _load_abstract_profiles()
     provider = get_embedding_provider()
     if provider is None:
-        return []
+        logger.info("embedding_disabled", extra={"embedding_provider": settings.embedding_provider})
+        return _rule_based_resume_matches(jd_skills, resume_text, abstract_profiles), []
     skills = _dedupe([s for s in jd_skills if str(s).strip()])
     if not skills:
-        return []
+        return [], []
     chunks = _resume_chunks(resume_text)
     if not chunks:
-        return []
+        return [], []
     # Limit semantic workload while keeping multilingual rescue behavior.
     limit = min(max(settings.embedding_candidate_limit, 1), _MAX_EMBEDDING_CANDIDATES)
     probe_skills = skills[:limit]
-    texts = chunks + probe_skills
+    abstract_keys = {_skill_key(s) for s in probe_skills if _skill_key(s) in abstract_profiles}
+    abstract_definition_items: list[tuple[str, str]] = []
+    role_prototype_items: list[tuple[str, str, str]] = []
+    for key in abstract_keys:
+        profile = abstract_profiles.get(key, {})
+        grounding_obj = profile.get("grounding", [])
+        grounding = grounding_obj if isinstance(grounding_obj, list) else []
+        for g in grounding[:8]:
+            g_norm = str(g).strip()
+            if g_norm:
+                abstract_definition_items.append((key, g_norm))
+        # Reuse ontology grounding lines as additional positive role prototypes.
+        for g in grounding[:6]:
+            g_norm = str(g).strip()
+            if g_norm:
+                role_prototype_items.append((key, "pos", g_norm))
+        proto = _ABSTRACT_ROLE_PROTOTYPES.get(key, {})
+        for p in proto.get("positive", ())[:8]:
+            txt = str(p).strip()
+            if txt:
+                role_prototype_items.append((key, "pos", txt))
+        for n in proto.get("negative", ())[:8]:
+            txt = str(n).strip()
+            if txt:
+                role_prototype_items.append((key, "neg", txt))
+    texts = (
+        chunks
+        + probe_skills
+        + [d for _, d in abstract_definition_items]
+        + [t for _, _, t in role_prototype_items]
+    )
     try:
         embeddings = await provider.embed_texts(texts)
     except Exception:  # noqa: BLE001
-        return []
+        logger.warning(
+            "embedding_match_failed",
+            extra={
+                "embedding_provider": getattr(provider, "name", "unknown"),
+                "embedding_model": getattr(provider, "model", ""),
+            },
+            exc_info=True,
+        )
+        return _rule_based_resume_matches(probe_skills, resume_text, abstract_profiles), []
     if not embeddings or len(embeddings) != len(texts):
-        return []
+        logger.warning(
+            "embedding_match_invalid_response",
+            extra={
+                "embedding_provider": getattr(provider, "name", "unknown"),
+                "expected_vectors": len(texts),
+                "actual_vectors": len(embeddings) if embeddings else 0,
+            },
+        )
+        return _rule_based_resume_matches(probe_skills, resume_text, abstract_profiles), []
     resume_vecs = embeddings[: len(chunks)]
-    skill_vecs = embeddings[len(chunks) :]
+    skills_offset = len(chunks)
+    skill_vecs = embeddings[skills_offset : skills_offset + len(probe_skills)]
+    definition_offset = skills_offset + len(probe_skills)
+    definition_vecs = embeddings[definition_offset : definition_offset + len(abstract_definition_items)]
+    role_vecs = embeddings[definition_offset + len(abstract_definition_items) :]
+    definition_map: dict[str, list[list[float]]] = defaultdict(list)
+    for (key, _), vec in zip(abstract_definition_items, definition_vecs):
+        definition_map[key].append(vec)
+    role_map: dict[str, dict[str, list[list[float]]]] = defaultdict(lambda: {"pos": [], "neg": []})
+    for (key, kind, _), vec in zip(role_prototype_items, role_vecs):
+        role_map[key][kind].append(vec)
     # Chunk-level matching tends to need a slightly lower threshold than whole-document vectors.
     threshold = max(0.4, settings.embedding_similarity_threshold - 0.1)
+    grounding_threshold = max(0.3, min(settings.abstract_grounding_threshold, 0.95))
     matched: list[str] = []
+    abstract_audit: list[dict[str, object]] = []
     for skill, vec in zip(probe_skills, skill_vecs):
         best = max((_cosine(rv, vec) for rv in resume_vecs), default=0.0)
         # Stage 1: semantic candidate.
         if best < threshold:
             continue
-        # Stage 2: rule validation for abstract skills.
-        if _rule_validate_abstract_skill(skill, resume_text):
-            matched.append(skill)
+        key = _skill_key(skill)
+        # Stage 2: ontology grounding for abstract skills.
+        if key in abstract_profiles:
+            grounding_vecs = definition_map.get(key, [])
+            grounding_best = max(
+                (_cosine(rv, gv) for rv in resume_vecs for gv in grounding_vecs),
+                default=0.0,
+            )
+            semantic_score = max(best, grounding_best)
+            grounding_pass = semantic_score >= grounding_threshold
+            role_sem_score = _role_semantic_score(
+                resume_vecs,
+                role_map.get(key, {}).get("pos", []),
+                role_map.get(key, {}).get("neg", []),
+            )
+            role_decision, role_low, role_high = _abstract_role_decision(role_sem_score)
+            role_pass = role_decision == "ACCEPT"
+            evidence_pass = _rule_validate_abstract_skill(skill, resume_text, abstract_profiles)
+            if grounding_pass and evidence_pass:
+                abstract_audit.append(
+                    {
+                        "skill": skill,
+                        "skill_key": key,
+                        "decision": role_decision,
+                        "role_score": round(role_sem_score, 4),
+                        "role_low": round(role_low, 4),
+                        "role_high": round(role_high, 4),
+                        "semantic_score": round(semantic_score, 4),
+                        "grounding_pass": grounding_pass,
+                        "evidence_pass": evidence_pass,
+                    }
+                )
+            if not (grounding_pass and role_pass and evidence_pass):
+                logger.info(
+                    "abstract_gate_reject",
+                    extra={
+                        "skill": skill,
+                        "semantic_pass": True,
+                        "grounding_pass": grounding_pass,
+                        "role_score": round(role_sem_score, 4),
+                        "role_threshold": settings.abstract_role_semantic_threshold,
+                        "role_decision": role_decision,
+                        "role_low": role_low,
+                        "role_high": role_high,
+                        "role_pass": role_pass,
+                        "evidence_pass": evidence_pass,
+                    },
+                )
+                continue
+        matched.append(skill)
+    abstract_audit = _apply_abstract_conflicts(abstract_audit)
+    abstract_decision_by_key = {
+        _skill_key(str(item.get("skill_key") or item.get("skill") or "")): str(item.get("decision", "")).upper()
+        for item in abstract_audit
+    }
+    abstract_skill_label_by_key = {
+        _skill_key(str(item.get("skill_key") or item.get("skill") or "")): str(item.get("skill") or "")
+        for item in abstract_audit
+    }
+    non_abstract = [s for s in matched if _skill_key(s) not in abstract_keys]
+    accepted_abstract = [
+        abstract_skill_label_by_key[k]
+        for k, d in abstract_decision_by_key.items()
+        if d == "ACCEPT" and abstract_skill_label_by_key.get(k)
+    ]
+    matched = _dedupe(non_abstract + accepted_abstract)
+    return matched, abstract_audit
+
+
+async def _semantic_resume_match(resume_text: str, jd_skills: list[str]) -> list[str]:
+    matched, _ = await _semantic_resume_match_with_audit(resume_text, jd_skills)
     return matched
+
+
+async def get_abstract_skill_review_flags(resume_text: str, jd_skills: list[str]) -> list[dict[str, object]]:
+    _, audit = await _semantic_resume_match_with_audit(resume_text, jd_skills)
+    return [a for a in audit if str(a.get("decision", "")) == "REVIEW"]
+
 
 
 def suggest_occupations(jd_text: str, occupations: list[tuple[str, str]]) -> list[tuple[str, str, float]]:
@@ -476,6 +1197,9 @@ def _extract_skills_from_map(text: str, mapping: dict[str, str]) -> list[str]:
                 continue
             phrase = " ".join(words[i : i + n])
             if phrase in mapping and phrase not in seen:
+                # Avoid leaking generic singleton tokens (e.g., "social") when they are part of a longer phrase.
+                if n == 1 and phrase in _LOW_SIGNAL_SINGLE_MATCH and (i + 1) < len(words):
+                    continue
                 found.append(mapping[phrase])
                 seen.add(phrase)
                 # Keep the longest match at this position; avoid adding shorter token-level duplicates.

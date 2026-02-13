@@ -116,6 +116,21 @@ async def test_multilingual_leadership_detection():
 def test_abstract_skill_rule_validation():
     from app.services import skill_matcher as skill_matcher_module
 
-    assert skill_matcher_module._rule_validate_abstract_skill("leadership", "Bisa mengelola tim besar.")
-    assert not skill_matcher_module._rule_validate_abstract_skill("leadership", "Experienced in backend APIs.")
+    abstract_profiles = {
+        "leadership": {
+            "aliases": {"leadership", "memimpin tim", "mengelola tim", "team lead"},
+            "grounding": ["Leadership"],
+        }
+    }
+    assert skill_matcher_module._rule_validate_abstract_skill(
+        "leadership", "Bisa mengelola tim besar.", abstract_profiles
+    )
+    assert not skill_matcher_module._rule_validate_abstract_skill(
+        "leadership", "Experienced in backend APIs.", abstract_profiles
+    )
+    assert skill_matcher_module._rule_validate_abstract_skill(
+        "leadership",
+        "Responsible for guiding junior designers and oversaw project delivery.",
+        abstract_profiles,
+    )
     assert skill_matcher_module._rule_validate_abstract_skill("kubernetes", "Kubernetes operator development.")

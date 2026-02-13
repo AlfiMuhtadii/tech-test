@@ -51,15 +51,18 @@ async def _load_parent_by_child() -> dict[str, set[str]]:
             )
         ).all()
         for parent_id, child_id, relation_type in relation_rows:
-            rel = str(relation_type or "").lower()
-            if rel not in {"narrower_than", "broader_than", "child_of", "parent_of", "equivalent_to"}:
+            rel_raw = str(relation_type or "")
+            rel = rel_raw.lower()
+            is_parent_child = rel in {"narrower_than", "broader_than", "child_of", "parent_of", "broader", "narrower"}
+            is_equivalent = rel in {"equivalent_to", "related", "related_to"}
+            if not is_parent_child and not is_equivalent:
                 continue
             parents = alias_by_canonical.get(int(parent_id), set())
             children = alias_by_canonical.get(int(child_id), set())
             for child in children:
                 target_parents = parent_by_child.setdefault(child, set())
                 target_parents.update(parents)
-            if rel == "equivalent_to":
+            if is_equivalent:
                 for parent in parents:
                     target_parents = parent_by_child.setdefault(parent, set())
                     target_parents.update(children)

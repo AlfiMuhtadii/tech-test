@@ -19,7 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.models.gap import GapAnalysis, GapAnalysisStatus, GapResult, LlmRun, LlmRunStatus
 from app.db.session import AsyncSessionLocal
 from app.core.config import settings
-from app.services.skill_matcher import match_skills, detect_skills
+from app.services.skill_matcher import match_skills, detect_skills, get_abstract_skill_review_flags
 from app.services.skill_taxonomy import extract_skills, get_onet_skill_kind_map_db
 from app.services.esco_repository import get_skill_depth_map
 
@@ -1278,6 +1278,8 @@ async def _persist_success(
         if len(action_steps) >= 1:
             roadmap_markdown = _inject_steps_into_roadmap(roadmap_markdown, action_steps)
 
+    abstract_review_flags = await get_abstract_skill_review_flags(analysis.resume_text, jd_extracted)
+
     # Decision layer
     llm_missing_set = {s.lower() for s in llm_refined_missing}
     matcher_missing_set = {s.lower() for s in matcher_missing}
@@ -1341,6 +1343,8 @@ async def _persist_success(
         review_reasons.append("reject_confidence")
     elif confidence_score < 0.75:
         review_reasons.append("low_confidence")
+    if abstract_review_flags:
+        review_reasons.append("abstract_skill_review_band")
 
     review_required = bool(review_reasons)
     if confidence_score < 0.5:
@@ -1362,7 +1366,7 @@ async def _persist_success(
         confidence_score=confidence_score,
         decision=decision,
         review_required=review_required,
-        review_reasons={"reasons": review_reasons, "critical_missing": critical_missing},
+        review_reasons={"reasons": review_reasons, "critical_missing": critical_missing, "abstract_skill_reviews": abstract_review_flags},
     )
     await session.refresh(analysis)
     if analysis.status == GapAnalysisStatus.DONE and analysis.gap_result is not None:

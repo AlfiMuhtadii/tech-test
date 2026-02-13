@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import String, Text, DateTime, Enum, ForeignKey, CHAR, Index, Float, Boolean
+from sqlalchemy import String, Text, DateTime, Enum, ForeignKey, CHAR, Index, Float, Boolean, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
@@ -16,6 +16,11 @@ class GapAnalysisStatus(str, enum.Enum):
 class LlmRunStatus(str, enum.Enum):
     SUCCESS = "SUCCESS"
     FAILED = "FAILED"
+
+class HumanReviewDecision(str, enum.Enum):
+    ACCEPT = "ACCEPT"
+    REJECT = "REJECT"
+    SKIP = "SKIP"
 
 class GapAnalysis(Base):
     __tablename__ = "gap_analyses"
@@ -90,4 +95,34 @@ class LlmRun(Base):
 
     __table_args__ = (
         Index("ix_llm_runs_created_at", "created_at"),
+    )
+
+
+class AbstractSkillReview(Base):
+    __tablename__ = "abstract_skill_reviews"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    gap_analysis_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("gap_analyses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    skill_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    skill_label: Mapped[str] = mapped_column(String(255), nullable=False)
+    system_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    human_decision: Mapped[HumanReviewDecision] = mapped_column(
+        Enum(HumanReviewDecision, name="human_review_decision"), nullable=False
+    )
+    role_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    role_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    role_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reviewer: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    gap_analysis = relationship("GapAnalysis")
+
+    __table_args__ = (
+        UniqueConstraint("gap_analysis_id", "skill_key", name="uq_abstract_skill_review_gap_skill"),
+        Index("ix_abstract_skill_reviews_skill_key", "skill_key"),
+        Index("ix_abstract_skill_reviews_reviewed_at", "reviewed_at"),
     )

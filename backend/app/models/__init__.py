@@ -1,4 +1,4 @@
-from app.models.gap import GapAnalysis, GapResult, LlmRun
+﻿from app.models.gap import GapAnalysis, GapResult, LlmRun, AbstractSkillReview
 from app.models.esco import (
     EscoSkill,
     EscoOccupation,
@@ -7,12 +7,21 @@ from app.models.esco import (
     EscoLanguageSkill,
 )
 from app.models.onet import OnetSkill, OnetGeneralSkill, OnetTechnologySkill
-from app.models.skill_ontology import SkillCanonical, SkillAlias, SkillRelation
+from app.models.onet_concept import OnetConcept, OnetConceptAlias, OnetConceptRelation
+from app.models.skill_ontology import (
+    SkillCanonical,
+    SkillAlias,
+    SkillExternalMapping,
+    CanonicalSkillOverride,
+    OntologySnapshot,
+    SkillRelation,
+)
 
 __all__ = [
     "GapAnalysis",
     "GapResult",
     "LlmRun",
+    "AbstractSkillReview",
     "EscoSkill",
     "EscoOccupation",
     "EscoSkillGroup",
@@ -21,7 +30,13 @@ __all__ = [
     "OnetSkill",
     "OnetGeneralSkill",
     "OnetTechnologySkill",
+    "OnetConcept",
+    "OnetConceptAlias",
+    "OnetConceptRelation",
     "SkillCanonical",
     "SkillAlias",
+    "SkillExternalMapping",
+    "CanonicalSkillOverride",
+    "OntologySnapshot",
     "SkillRelation",
 ]
